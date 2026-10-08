@@ -396,8 +396,10 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
         the registry count. The owned process must exit on teardown."""
         import threading
 
+        from hermes_cli import _subprocess_compat
+
         spawned = []
-        real_popen = subprocess.Popen
+        real_popen = _subprocess_compat.fork_safe_popen
 
         def _capturing_popen(args, **kwargs):
             proc = real_popen(args, **kwargs)
@@ -405,7 +407,9 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
             return proc
 
         results = []
-        with patch("tools.code_kernel.subprocess.Popen", side_effect=_capturing_popen):
+        # The kernel spawn seam (#97296): on macOS fork_safe_popen hands subprocess.Popen a
+        # posix_spawn trampoline argv, so capture the program argv one level up.
+        with patch("hermes_cli._subprocess_compat.fork_safe_popen", side_effect=_capturing_popen):
             with _kernel_config():
                 def _cell():
                     results.append(self._run_as("conv-a", "import time; time.sleep(0.3)", task_id="t"))

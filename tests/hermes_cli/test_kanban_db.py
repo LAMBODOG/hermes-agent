@@ -1655,6 +1655,7 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
             self.pid = 4242
 
     monkeypatch.setattr("subprocess.Popen", _FakePopen)
+    monkeypatch.setattr("hermes_cli._subprocess_compat.fork_safe_popen", _FakePopen)
 
     task = kb.Task(
         id="t_import_root", title="x", body=None, assignee="coder", status="ready",
