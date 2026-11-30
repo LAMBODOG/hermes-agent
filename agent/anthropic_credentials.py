@@ -288,7 +288,49 @@ def _find_claude_code_keychain_item() -> Optional[tuple[str, dict[str, Any]]]:
     return (account, payload) if isinstance(payload, dict) else None
 
 
+# Local patch 2026-10-23 (reversible; original in ~/.hermes/backups/anthropic-keychain-cache-20261023/):
+# every API call spawned a `security find-generic-password` subprocess. Cache the result in-process for a
+# short TTL so N concurrent workers stop hammering securityd/trustd. Safety rules:
+#   * a payload whose access token expires within _KC_CACHE_MIN_LEFT_MS is never served from cache
+#   * a miss (no item) is cached for a shorter TTL so a fresh Claude Code login is noticed quickly
+#   * the cache is dropped after any Hermes-initiated keychain write (_invalidate_keychain_cache)
+_KC_CACHE_TTL_S = 30.0
+_KC_CACHE_MISS_TTL_S = 15.0
+_KC_CACHE_MIN_LEFT_MS = 180_000
+_kc_cache_lock = threading.Lock()
+_kc_cache: Optional[tuple[float, Optional[dict[str, Any]]]] = None
+
+
+def _invalidate_keychain_cache() -> None:
+    global _kc_cache
+    with _kc_cache_lock:
+        _kc_cache = None
+
+
 def _read_claude_code_keychain_payload() -> Optional[dict[str, Any]]:
+    """Cached wrapper around the ``security`` subprocess read (see the patch note above)."""
+    global _kc_cache
+    now = time.monotonic()
+    with _kc_cache_lock:
+        cached = _kc_cache
+    if cached is not None:
+        stamped, payload = cached
+        age = now - stamped
+        if payload is None:
+            if age < _KC_CACHE_MISS_TTL_S:
+                return None
+        elif age < _KC_CACHE_TTL_S:
+            oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+            exp = oauth.get("expiresAt") if isinstance(oauth, dict) else None
+            if not isinstance(exp, (int, float)) or exp - int(time.time() * 1000) > _KC_CACHE_MIN_LEFT_MS:
+                return payload
+    fresh = _read_claude_code_keychain_payload_uncached()
+    with _kc_cache_lock:
+        _kc_cache = (time.monotonic(), fresh)
+    return fresh
+
+
+def _read_claude_code_keychain_payload_uncached() -> Optional[dict[str, Any]]:
     """Raw ``{"claudeAiOauth": {...}, ...}`` payload from the macOS Keychain, or None.
 
     Returns the full entry (not the normalised credential record) so a refresh
@@ -610,6 +652,8 @@ def _mirror_claude_code_credentials_to_keychain(
     except Exception as e:  # the file commit already succeeded; a Keychain hiccup must not fail the rotation
         logger.debug("Keychain mirror skipped (%s)", e)
         return
+    finally:
+        _invalidate_keychain_cache()
     if result.returncode != 0:
         logger.debug("Keychain mirror failed (rc=%s): %s", result.returncode, (result.stderr or "").strip()[:200])
 

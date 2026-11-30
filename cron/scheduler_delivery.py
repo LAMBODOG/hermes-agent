@@ -457,7 +457,18 @@ def _home_env_lookup(env_var: str, suffix: str = "", *, strip: bool = False) -> 
         get_secret = None  # type: ignore
 
     def read(name: str) -> str:
-        value = (get_secret(name, "") or "") if get_secret is not None else os.getenv(name, "")
+        try:
+            value = (get_secret(name, "") or "") if get_secret is not None else os.getenv(name, "")
+        except Exception:
+            # LOCAL PATCH (2026-11-09): a missing profile secret scope means "this profile has no
+            # value for <name>", never a delivery failure. Without this, every delivery attempt
+            # outside a set_secret_scope(...) block on a multiplexed gateway raised
+            # UnscopedSecretError (e.g. MATRIX_HOME_ROOM on a box where matrix is not configured),
+            # which killed managed kanban workers with "Hermes couldn't save this conversation".
+            # Deliberately does NOT fall back to os.getenv: that could read a sibling profile's
+            # value. Re-apply after `hermes update` (backup:
+            # ~/.hermes/backups/scheduler-delivery-20261109/).
+            value = ""
         return value.strip() if strip else value
 
     value = read(env_var + suffix)

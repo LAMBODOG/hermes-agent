@@ -20,6 +20,12 @@ from utils import atomic_json_write
 logger = logging.getLogger(__name__)
 _warned: set[Path] = set()
 
+# A payload parked because its target was not ready is only useful while it is still news.
+# Admitting it hours later presents an old alert as current: on 2026-11-01 an 08:00 sweep was
+# delivered at 23:00 and a 19-hour-old MiniMax window report arrived as if fresh. Past this age
+# the record is expired, not delivered — every producer runs again on its own schedule.
+_MAX_PARKED_AGE_S = 1800
+
 
 def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -> None:
     """Park one never-admitted output under its delivery id; a later tick hands it to the owner."""
@@ -71,6 +77,15 @@ def _dispose(path: Path, record: dict) -> bool:
     if reason := _malformed(record):
         record.update(status="ambiguous", error=reason)
         return True
+    import time
+    parked_ns = record.get("sequence")
+    if isinstance(parked_ns, (int, float)) and parked_ns > 0:
+        age_s = (time.time_ns() - int(parked_ns)) / 1e9
+        if age_s > _MAX_PARKED_AGE_S:
+            record.update(
+                status="expired",
+                error=f"parked {age_s / 60:.0f} min before its target was ready; not delivered")
+            return True
     home = Path(record["home"]).resolve()
     for_failure = bool(record.get("for_failure"))
     if not (home / "state.db").is_file():

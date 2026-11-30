@@ -2138,11 +2138,53 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
     return _with_job(job_id, apply)
 
 
+def _pause_audit_reason() -> str:
+    """SHA-5686: attribute a pause that carries no stated reason.
+
+    ``hermes cron pause`` has no --reason flag, so every CLI pause left ``paused_reason=None``
+    and the audit trail was empty: a paused critical scheduler (Linear puller 26e3b6909e43,
+    2026-11-28) was indistinguishable from an idle fleet and nothing alarmed. This names the
+    caller so the NEXT pause is attributable instead of UNIDENTIFIED. Use
+    ~/.hermes/scripts/cron-pause.py <job_id> "<reason>" to state a real reason.
+    """
+    import subprocess as _sp
+
+    bits = []
+    try:
+        ppid = os.getppid()
+        cmd = ""
+        try:
+            cmd = _sp.run(["ps", "-o", "command=", "-p", str(ppid)],
+                          capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            cmd = ""
+        bits.append(f"caller_pid={ppid}" + (f" caller={cmd[:140]}" if cmd else ""))
+    except Exception:
+        pass
+    for _var in ("HERMES_SESSION_ID", "HERMES_CRON_JOB_ID", "HERMES_PROFILE",
+                 "HERMES_CHAT_ID", "HERMES_CRON_SOURCE"):
+        _val = os.environ.get(_var)
+        if _val:
+            bits.append(f"{_var}={_val}")
+    try:
+        import getpass as _gp
+        bits.append(f"user={_gp.getuser()}")
+    except Exception:
+        pass
+    return ("paused with no stated reason (audit default); " + " ".join(bits)).strip()
+
+
 def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """Pause a job without deleting it. Accepts a job ID or name."""
+    """Pause a job without deleting it. Accepts a job ID or name.
+
+    SHA-5686: a pause MUST carry a reason. The CLI has no --reason flag, so the reason is
+    defaulted (and attributed to the caller) here rather than leaving paused_reason=None.
+    """
     job = resolve_job_ref(job_id)
     if not job:
         return None
+    if not (reason or "").strip():
+        reason = _pause_audit_reason()
     return update_job(job["id"], {
         "enabled": False,
         "state": "paused",
@@ -2182,11 +2224,21 @@ def resume_job(job_id: str) -> Optional[dict[str, Any]]:
         raise ValueError(
             f"Cannot resume: one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and will never fire.")
+    # SHA-5686: resuming used to ERASE the pause trail (paused_at/paused_reason -> None), so a
+    # critical scheduler that was paused and then resumed left no trace of why. Archive it.
+    _hist = list(job.get("pause_history") or [])
+    if job.get("paused_reason") or job.get("paused_at"):
+        _hist.append({
+            "paused_at": job.get("paused_at"),
+            "paused_reason": job.get("paused_reason"),
+            "resumed_at": _hermes_now().isoformat(),
+        })
     return update_job(job["id"], {
         "enabled": True,
         "state": "scheduled",
         "paused_at": None,
         "paused_reason": None,
+        "pause_history": _hist[-10:],
         "next_run_at": next_run_at,
     })
 
