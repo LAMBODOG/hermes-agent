@@ -1101,9 +1101,12 @@ def _kill_process_group_posix(proc) -> None:
         descendants = psutil.Process(proc.pid).children(recursive=True)
     except Exception:
         descendants = []
-    if pgid == os.getpgrp():
-        # The child shares OUR group (a spawner that skipped setsid — the Darwin gateway's
-        # posix_spawn shim, #107029): killpg would signal the caller itself. Tear down by PID.
+    if pgid != proc.pid or pgid == os.getpgrp():
+        # Only a group the child LEADS may be signalled: start_new_session=True makes
+        # pgid == proc.pid (guarded by _hermes_owned_pgid), so anything else — a child in
+        # OUR group (the Darwin posix_spawn shim, #107029) or in a group we do not own at
+        # all — is torn down by PID, never by killpg. killpg would signal every member of
+        # a group that is not the spawned subtree, up to and including the caller itself.
         _kill_known_pids(proc, descendants)
     else:
         try:
