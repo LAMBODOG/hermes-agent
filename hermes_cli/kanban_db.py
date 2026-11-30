@@ -1824,6 +1824,48 @@ def _set_task_override(
     return True
 
 
+def _clear_review_phase_pin(conn: sqlite3.Connection, task_id: str, *, source: str) -> bool:
+    """Drop the review phase's pin as a card leaves ``review`` for its implementer.
+
+    ``model_override`` is task-scoped, so a pin cannot say "for the reviewer
+    only". A pin written for the review phase (``review-pin-guard`` sets the
+    reviewer's engine on a card sitting in ``review``) survived the review ->
+    implementer exit, and the next dispatch then launched the BUILDER on the
+    reviewer's engine: bank-readiness 2026-11-29, ``t_fe2b963a`` came back to
+    ``cc`` still pinned ``grok-4.7``/``xai-oauth``, and ``t_e5c4d2fd`` run 13285
+    spawned ``cc pid=28398 model=grok-4.7`` while the corrected re-dispatch
+    (run 13286, after ``set-model none``) spawned ``model=None``. It also
+    poisoned the NEXT review: the required reviewer family is derived from the
+    builder's family, so a builder accidentally on xai made the gate demand a
+    non-xai reviewer — independence enforced on the wrong axis, silently.
+
+    Runs inside the caller's ``write_txn``, after the task row has been returned
+    to the implementer. The clear is recorded as a ``model_override_set`` event
+    carrying ``previous`` (the pin it replaced) and ``source`` (this transition)
+    — ``_guard_pin_events`` refuses a pin move without it, so a transition that
+    cleared the pin silently cannot commit. An unpinned card is left untouched:
+    no pin column is named, so ``PinSnapshotGate`` takes no snapshot and no
+    event is written. Returns whether a pin was cleared.
+    """
+    previous = _pin_columns(conn, task_id)
+    if previous is None or previous == (None, None):
+        return False
+    conn.execute(
+        "UPDATE tasks SET model_override = NULL, provider_override = NULL WHERE id = ?",
+        (task_id,),
+    )
+    _append_event(
+        conn, task_id, "model_override_set",
+        {
+            "model": None,
+            "provider": None,
+            "previous": {"model": previous[0], "provider": previous[1]},
+            "source": source,
+        },
+    )
+    return True
+
+
 def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optional[str]) -> bool:
     """Set (empty clears; ``"none"`` pins thinking OFF) the per-task reasoning
     effort. Independent of the model override so clearing one never resets the
@@ -2527,6 +2569,11 @@ def claim_review_task(
                 "WHERE id = ? AND status = 'review' AND claim_lock IS NULL", (task_id,),
             )
             if demoted.rowcount == 1:
+                # A demoted card is heading for the IMPLEMENTER lane, so the
+                # reviewer's pin must not ride along (same leak as
+                # request_changes: review-pin-guard pins the reviewer engine on
+                # a card sitting in review).
+                _clear_review_phase_pin(conn, task_id, source="parent_reopen_demotion")
                 _append_event(
                     conn, task_id, "dependency_wait",
                     {"reason": "parent_reopened", "source_status": "review"},
@@ -3764,6 +3811,11 @@ def request_changes(
         )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"
+        # The reviewer's engine is a review-phase choice: leaving its pin on the
+        # row is what launched the builder on it (t_fe2b963a, t_e5c4d2fd). The
+        # card has just been returned to the implementer, so the pin goes with
+        # the review phase, audited by a model_override_set event.
+        _clear_review_phase_pin(conn, task_id, source="request_changes")
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
         )
@@ -3932,6 +3984,10 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        # Same review -> implementer exit as request_changes(): the pin that
+        # launched the reviewer must not launch the builder (see
+        # _clear_review_phase_pin).
+        _clear_review_phase_pin(conn, task_id, source="reopen_review")
         payload: dict[str, Any] = {"status": new_status}
         if implementer:
             payload["implementer"] = implementer
