@@ -28,8 +28,13 @@ RECORDED = 178864182760  # spawn-time baseline (start ticks / psutil centisecond
 
 def _fake_proc():
     """A live wrapper whose spawn-time PGID/start-time baselines were captured."""
+    # The wrapper leads the group it runs in (start_new_session=True), so its pgid IS its
+    # pid — what the spawner records (``_hermes_pgid = proc.pid``).  A pgid the child does
+    # not lead is never signalable as a group any more (t_4abc50fe), so the fake's pid and
+    # pgid are the same number: the pre-t_4abc50fe shape (pid 12345, pgid 67890) asserted a
+    # killpg on a group no child of ours led.
     return SimpleNamespace(
-        pid=12345,
+        pid=67890,
         _hermes_pgid=67890,
         _hermes_pgid_start=RECORDED,
         poll=lambda: 0,
