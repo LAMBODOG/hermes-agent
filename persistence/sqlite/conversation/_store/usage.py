@@ -123,7 +123,10 @@ def update_token_counts(
     # proof the create already happened, so the creator never returns to repair an anonymous
     # ``unknown`` placeholder and the session stays a phantom for life (#111999).
     _insert_session_row(holder, session_id, source or "unknown", model=model)
-    holder._execute_write(lambda conn: _update_token_counts_in_transaction(holder, conn, session_id, **values))
+    # Declared, not defaulted: this path's contract is to be REFUSED and hand the delta back to the
+    # accounting queue (_apply_token_batch), never to sit out a sibling's hold behind the mutex.
+    holder._execute_write(lambda conn: _update_token_counts_in_transaction(holder, conn, session_id, **values),
+                          patience_s=holder._WRITE_PATIENCE_S)
 
 
 def _update_token_counts_in_transaction(

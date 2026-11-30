@@ -5,6 +5,9 @@ A write that cannot take ``StoreHolder._lock`` within its patience is refused be
 damage). The cases pin it end to end:
 
 * best-effort activity and lease-shaped writes give up inside their patience while the mutex is held;
+* a write that declared NO patience of its own queues out a slow sibling's hold instead of being
+  refused (job 04a34732cd35: a 60-92 s compression transcript publish failed a routine cron write);
+* that queue is bounded by ``_WRITER_MUTEX_QUEUE_S``, and the holder is logged while writers queue;
 * the refusal is classified as in-process contention, not a foreign SQLite writer;
 * the refusal names the in-process holder (thread, call site, held-for) without SQL or values;
 * queued token accounting that hits the refusal keeps the delta and applies it once the mutex frees.
@@ -17,6 +20,7 @@ import time
 
 import pytest
 
+from persistence.sqlite._state import write as write_module
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence.sqlite._state.write import WriterMutexTimeout
 from storage_errors import is_sqlite_lock_error
@@ -165,3 +169,79 @@ def test_queued_token_delta_survives_a_mutex_refusal(db, monkeypatch, caplog):
     assert db.flush_token_counts(timeout=10.0)
     row = get_session(db, "owned")
     assert (row["input_tokens"], row["output_tokens"]) == (7, 3), "queued token delta was lost"
+
+
+def test_write_without_its_own_patience_queues_out_a_slow_holder(db, monkeypatch):
+    """Job 04a34732cd35's shape: a routine write must outlast a slow sibling, never be failed by it."""
+    monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.2)
+    monkeypatch.setattr(StoreHolder, "_WRITER_MUTEX_QUEUE_S", 5.0)
+    holder, release = _hold_writer_mutex(db, hold_s=1.0)
+    try:
+        started = time.monotonic()
+        db._write_sql("UPDATE sessions SET title = ? WHERE id = ?", ("queued", "owned"))
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        holder.join(5)
+    assert elapsed > 0.2, f"the write was refused at its patience instead of queueing ({elapsed:.3f}s)"
+    assert get_session(db, "owned")["title"] == "queued", "the queued write did not commit"
+
+
+def test_the_queue_is_bounded_and_a_wedged_holder_is_named_in_the_refusal(db, monkeypatch, caplog):
+    """Queueing must not mean forever: past the ceiling the refusal fires, naming the wedged holder."""
+    monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.05)
+    monkeypatch.setattr(StoreHolder, "_WRITER_MUTEX_QUEUE_S", 0.3)
+    holder, release = _hold_writer_mutex(db, hold_s=10)
+    try:
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            with pytest.raises(WriterMutexTimeout) as raised:
+                db._write_sql("UPDATE sessions SET title = ? WHERE id = ?", ("never", "owned"))
+            elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        holder.join(10)
+    assert 0.25 <= elapsed < 4.0, f"a 0.3 s-ceiling write settled at {elapsed:.3f}s (holder held 10 s)"
+    exc = raised.value
+    # The appended holder must not move the refusal out of the lock class callers retry on.
+    assert isinstance(exc, sqlite3.OperationalError) and is_sqlite_lock_error(exc)
+    assert classify_persistence_error(exc) == "locked"
+    assert "in-process" in str(exc) and "another Hermes process" not in str(exc)
+    # A writer that spent the whole queue names its holder in the error line itself: for a cron job
+    # that line is the entire failure body, so a timeout with no holder is not diagnosable.
+    assert "held by thread 'slow-transcript-writer'" in str(exc)
+    assert "held for" in str(exc)
+    assert "never" not in str(exc) and "UPDATE" not in str(exc)
+    lines = [r.getMessage() for r in caplog.records if "writer mutex" in r.getMessage()]
+    assert lines and "held by thread 'slow-transcript-writer'" in lines[-1]
+    assert "slow_write" in lines[-1] and "never" not in lines[-1]
+    assert get_session(db, "owned")["title"] == "kept", "the refused write ran anyway"
+
+
+def test_a_slow_holder_is_named_while_writers_queue_past_their_patience(db, monkeypatch, caplog):
+    """The holder is visible WHILE the write is queued, not only once the ceiling expires."""
+    monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.05)
+    monkeypatch.setattr(StoreHolder, "_WRITER_MUTEX_QUEUE_S", 10.0)
+    monkeypatch.setattr(write_module, "_OWNER_LOG_INTERVAL_S", 0.05)
+    holder, release = _hold_writer_mutex(db, hold_s=1.0)
+    outcome = []
+
+    def queued_write():
+        try:
+            db._write_sql("UPDATE sessions SET title = ? WHERE id = ?", ("queued", "owned"))
+            outcome.append("ok")
+        except Exception as exc:  # asserted below
+            outcome.append(exc)
+
+    writer = threading.Thread(target=queued_write, name="cron-admission")
+    try:
+        writer.start()
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            wait_until(lambda: any("writer mutex" in r.getMessage() for r in caplog.records), timeout=5.0,
+                       what="the holder to be logged while the writer was still queued")
+        assert writer.is_alive(), "the writer settled before the holder was logged: nothing was visible"
+    finally:
+        release.set()
+        holder.join(5)
+        writer.join(5)
+    assert outcome == ["ok"], outcome

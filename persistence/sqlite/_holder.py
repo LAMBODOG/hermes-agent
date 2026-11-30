@@ -241,6 +241,17 @@ class StoreHolder:
     # writes (failure aborts the turn) get the long budget; observation-only activity
     # writes sit on the response-critical path and get a sub-second one.
     _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5
+    # The in-process writer mutex is held for a sibling's WHOLE callback, and one such callback
+    # (a compression transcript publish on a large session) measured 60-92 s on 2026-11-29 —
+    # p50 3.4 s / p90 21.2 s / max 92.2 s over 315 refusals, logs/errors.log.1. A caller that
+    # declares no budget of its own therefore queues for the mutex to this hard ceiling instead of
+    # being refused at the routine patience: the refusal is raised before BEGIN, so its write has
+    # not begun and taking it late is exactly-once safe, while refusing it because a sibling was
+    # slow is what failed the 08:00 cron fire (job 04a34732cd35, 2026-11-29T08:01). Callers that DO
+    # declare a budget keep theirs untouched (activity/lease 0.5 s, transcript 60 s, ledger 10 s).
+    # Anchored on the 300 s compression lease TTL: a hold longer than that is wedged, not slow, and
+    # a waiter logs the holder every _OWNER_LOG_INTERVAL_S while it queues.
+    _WRITER_MUTEX_QUEUE_S = 300.0
     # A live compression lock gets a short wait (compression publishes in seconds), but the lease
     # is a correctness boundary: a writer still locked out afterwards is refused.
     # Observation-only activity heartbeat/label writes (#76354 review S1): these run on (or adjacent to) the
@@ -820,9 +831,16 @@ class StoreHolder:
         immediately; on locked/busy the Python lock is released, a jitter slept,
         and the WHOLE callback retried — *fn* must stay idempotent under retry."""
         self._log_reopen_notice("write")
+        declared = patience_s is not None
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
-        deadline = time.monotonic() + patience_s
+        now = time.monotonic()
+        deadline = now + patience_s
+        # A caller that declared no budget of its own queues for the writer mutex to the hard ceiling
+        # (_WRITER_MUTEX_QUEUE_S); a caller that declared one keeps exactly that, because its caller
+        # has a shorter recovery path than the hold. Either way the refusal reaches it before BEGIN,
+        # so nothing has run and the write is exactly-once safe to take late (see #99502).
+        queue_until = None if declared else now + self._WRITER_MUTEX_QUEUE_S
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
@@ -845,7 +863,8 @@ class StoreHolder:
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn),
+                                        queue_until=queue_until):
                     self._raise_if_db_replaced()
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
@@ -869,6 +888,8 @@ class StoreHolder:
                 return result
             except WriterMutexTimeout:
                 # No transaction began; preserve local contention attribution and never replay it.
+                # A caller that declared no budget already queued to the hard ceiling, so reaching
+                # here means the holder is WEDGED, not slow, and the error names it.
                 raise
             except (SessionCompressionInProgressError, CompressionInProgress):
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.

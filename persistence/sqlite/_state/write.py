@@ -63,19 +63,40 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+# One constant: callers classify on this wording (persistence.core.errors) and a cron job's failure
+# body prints it verbatim, so it must not drift with the diagnostics appended to it.
+_MUTEX_REFUSAL = "database is locked (in-process state.db writer mutex exceeded write patience)"
+
+
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
-    """Do not let an observation or lease renewal queue forever behind another writer.
+def writer_mutex_until(lock, deadline, *, db=None, site=None, queue_until=None):
+    """Take the in-process writer mutex, or refuse — naming the holder — once the budget is spent.
+
+    ``deadline`` is the caller's own patience. ``queue_until``, a LATER monotonic instant when
+    given, is the hard ceiling that a caller which declared no budget of its own keeps queueing to:
+    a sibling holds this mutex for its WHOLE callback (a compression transcript publish on a large
+    session measured 60-92 s), so a refusal is only correct once that sibling is wedged, never
+    merely slow. Past ``deadline`` the holder is re-logged on the owner-log cadence, so a stuck
+    holder is visible while writers queue instead of silent until the ceiling.
 
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    ceiling = deadline if queue_until is None else max(deadline, queue_until)
+    declared = queue_until is None
+    budget = deadline
+    while not lock.acquire(timeout=max(0.0, budget - time.monotonic())):
+        now = time.monotonic()
+        if now >= ceiling:
+            if db is not None:
+                _log_writer_owner(db, site)
+            raise WriterMutexTimeout(_refusal_message(db, declared))
+        if now + _OWNER_LOG_INTERVAL_S >= ceiling:
+            budget = ceiling  # last leg: the ceiling refusal is the line that reports the holder
+            continue
+        budget = now + _OWNER_LOG_INTERVAL_S
         if db is not None:
-            _log_writer_owner(db, site)
-        raise WriterMutexTimeout(
-            "database is locked (in-process state.db writer mutex exceeded write patience)"
-        )
+            _log_writer_owner(db, site, queued=True)  # still waiting past its own patience
     if db is not None:
         db._writer_owner = (threading.current_thread().name, site, time.monotonic())
     try:
@@ -86,7 +107,29 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
         lock.release()
 
 
-def _log_writer_owner(db, waiter_site) -> None:
+def _describe_owner(owner) -> "str | None":
+    """``thread 'name' in module:qualname (held for Ns)``, or None when no holder is recorded."""
+    if owner is None:
+        return None
+    name, site, since = owner
+    return f"thread {name!r} in {describe_site(site)} (held for {time.monotonic() - since:.1f}s)"
+
+
+def _refusal_message(db, declared: bool) -> str:
+    """The refusal text, with the holder appended only when a non-declaring waiter spent the queue.
+
+    A caller that declared its own patience keeps the stable wording its callers classify and match
+    on. A writer that queued all the way to the hard ceiling and still could not take the mutex names
+    its holder here, so the next occurrence is diagnosable from the error line alone — for a cron job
+    that line is the whole failure body. Only code locations are appended: no SQL, parameters or
+    frame locals."""
+    if declared or db is None:
+        return _MUTEX_REFUSAL
+    holder = _describe_owner(getattr(db, "_writer_owner", None))
+    return f"{_MUTEX_REFUSAL}; held by {holder}" if holder else _MUTEX_REFUSAL
+
+
+def _log_writer_owner(db, waiter_site, *, queued: bool = False) -> None:
     """One rate-limited WARNING naming who holds the writer mutex a waiter just gave up on."""
     key = str(getattr(db, "db_path", "?"))
     now = time.monotonic()
@@ -95,17 +138,17 @@ def _log_writer_owner(db, waiter_site) -> None:
             return
         _owner_logged_at[key] = now
     owner = getattr(db, "_writer_owner", None)
-    if owner is None:
-        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
-    else:
-        name, site, since = owner
-        holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s)"
+    holder = _describe_owner(owner) or (
+        "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+    )
     logger.warning(
         "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
-        "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "
-        "Logged at most once per %.0fs per database.",
+        "Not a foreign SQLite writer; %s Logged at most once per %.0fs per database.",
         getattr(getattr(db, "db_path", None), "name", key), describe_site(waiter_site),
-        threading.current_thread().name, holder, _OWNER_LOG_INTERVAL_S,
+        threading.current_thread().name, holder,
+        "the waiter keeps queueing and takes the mutex when the holder finishes."
+        if queued else "the refused write is retried or deferred by its caller.",
+        _OWNER_LOG_INTERVAL_S,
     )
 
 
