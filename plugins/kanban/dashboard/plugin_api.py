@@ -619,7 +619,9 @@ def _set_priority(conn, task_id: str, priority: int, board: Optional[str]) -> No
 def _apply_model_override(conn, task_id: str, p) -> bool:
     """Raises ValueError/RuntimeError from kanban_db for the caller to map."""
     new_model = None if p.clear_model_override else (p.model_override or "").strip() or None
-    return kanban_db.set_model_override(conn, task_id, new_model, provider=p.provider_override)
+    return kanban_db.set_model_override(
+        conn, task_id, new_model, provider=p.provider_override, source="kanban-dashboard"
+    )
 
 
 def _apply_reasoning_effort(conn, task_id: str, p) -> bool:

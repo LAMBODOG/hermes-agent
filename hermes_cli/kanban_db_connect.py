@@ -68,6 +68,10 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
         isolation_level=None,
         timeout=busy_timeout_ms / 1000.0,
     )
+    # Capture trace hooks from the start: a fresh connection has none, so the record
+    # is complete for this connection's whole life and the pin gate can restore a
+    # caller's callback instead of destroying it (M1). No-op on unwrappable conns.
+    _remember_trace_callback(conn)
     try:
         # Explicit PRAGMA (besides connect(timeout=)) so it is observable and
         # survives wrapper changes; PRAGMA assignments can't bind parameters.
@@ -1236,6 +1240,98 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
     return None
 
 
+# ``sqlite3`` exposes no getter for the installed trace callback, so the callback
+# ``_install_pin_gate`` replaces can only be observed by owning the setter. These
+# two keys live in the connection instance's ``__dict__`` — kanban connections are
+# ``TrackedConnection``, a Python ``sqlite3.Connection`` subclass, so they have
+# one: the real bound setter, and the last callback a CALLER installed through us.
+_REAL_SET_TRACE_KEY = "_hermes_real_set_trace_callback"
+_PREV_TRACE_KEY = "_hermes_previous_trace_callback"
+
+
+def _remember_trace_callback(conn: sqlite3.Connection) -> None:
+    """Capture *conn*'s trace hooks so ``_clear_pin_gate`` can put the caller's back.
+
+    ``sqlite3`` exposes no getter for the installed trace callback, so the hook the
+    pin gate replaces can only be seen by owning the setter. Installing a recording
+    setter at connect time — when a brand-new connection provably has no callback —
+    means every callback installed afterwards is remembered, and the pin gate
+    restores the caller's own instead of ``set_trace_callback(None)`` (M1, which
+    silently destroyed the statement probes a caller had installed). Our own gate
+    installs bypass the shim, so the recorded value is always a caller's callback.
+
+    No-op where the shim cannot be held: a bare ``sqlite3.Connection`` has no
+    ``__dict__`` and a read-only ``set_trace_callback``.
+    """
+    state = getattr(conn, "__dict__", None)
+    install = getattr(conn, "set_trace_callback", None)
+    if state is None or install is None or _REAL_SET_TRACE_KEY in state:
+        return
+    real = install
+
+    def _remember_set_trace_callback(callback):
+        state[_PREV_TRACE_KEY] = callback
+        return real(callback)
+
+    state[_REAL_SET_TRACE_KEY] = real
+    setattr(conn, "set_trace_callback", _remember_set_trace_callback)
+
+
+def _install_pin_gate(conn: sqlite3.Connection):
+    """Install the trace hook that decides when the pin snapshot is taken.
+
+    Returns the gate, or ``None`` when the connection cannot trace (test doubles,
+    a driver without trace support) or cannot record the callback it replaces.
+    ``None`` makes the caller take today's eager snapshot, so an untraceable
+    connection loses the saving, never the guard.
+
+    The callback already installed on *conn* is captured rather than discarded:
+    ``sqlite3`` has no getter for it, so the only way to see one is to own the
+    setter. A recording setter goes on the instance (kanban connections are a
+    Python ``sqlite3.Connection`` subclass with a ``__dict__``) and remembers
+    every callback a caller installs; ``_clear_pin_gate`` puts the last one back
+    (M1 — the unconditional ``set_trace_callback(None)`` this replaces silently
+    destroyed callers' own trace hooks). A connection that cannot record — a bare
+    ``sqlite3.Connection``, which has no ``__dict__`` and a read-only
+    ``set_trace_callback`` — gets no hook at all and takes the eager snapshot:
+    clobbering a caller's trace callback to buy a perf win is not a trade this
+    guard is allowed to make.
+    """
+    install = getattr(conn, "set_trace_callback", None)
+    if install is None:
+        return None
+    _remember_trace_callback(conn)
+    state = getattr(conn, "__dict__", None)
+    if state is None or _REAL_SET_TRACE_KEY not in state:
+        return None
+    gate = _kb.PinSnapshotGate(conn)
+    try:
+        state[_REAL_SET_TRACE_KEY](gate)
+    except (sqlite3.Error, NotImplementedError, AttributeError):
+        return None
+    return gate
+
+
+def _clear_pin_gate(conn: sqlite3.Connection, gate) -> None:
+    """Take *gate* off *conn* and put back the callback it replaced.
+
+    Restores the last callback the caller installed — never an unconditional
+    ``set_trace_callback(None)``, which destroys a caller's own trace hook (M1).
+    With no recorded callback the connection ends up untraced, exactly as before.
+    Never lets cleanup mask the caller's exception.
+    """
+    if gate is None:
+        return
+    state = getattr(conn, "__dict__", None) or {}
+    restore = state.get(_PREV_TRACE_KEY)
+    with contextlib.suppress(sqlite3.Error, AttributeError, NotImplementedError):
+        real = state.get(_REAL_SET_TRACE_KEY)
+        if real is None:
+            conn.set_trace_callback(restore)
+        else:
+            real(restore)
+
+
 @contextlib.contextmanager
 def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     """IMMEDIATE write transaction; a claim CAS inside is atomic — at most one
@@ -1270,25 +1366,58 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         return
 
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
+    # Snapshot the pinned rows and the event-row watermark so a pin change
+    # committed by this transaction can be checked against the
+    # model_override_set event it must have emitted. See kanban_db._guard_pin_events.
+    #
+    # The expensive half (the pinned-row scan, median 7.2 ms on a 6k-task board)
+    # is gated on the transaction actually naming a pin column: only such a
+    # statement can move a pin, and the trace hook fires before it executes, so
+    # the snapshot it takes is still pre-write. A claim CAS, a status flip or a
+    # comment therefore pays nothing. Connections whose driver has no trace hook
+    # (test doubles) keep the eager snapshot below — never a silently disabled
+    # guard.
+    # The watermark is read before the hook goes on: nothing may raise between
+    # installing the callback and the try/finally that removes it again.
+    watermark = _kb._events_watermark(conn)
+    pin_gate = _install_pin_gate(conn)
+    _pin_token = _kb._PIN_TXN_BEFORE.set(
+        {
+            "gate": pin_gate,
+            # Eager only when the connection could not be traced, so the guard
+            # keeps working where the hook cannot be installed.
+            "pins": _kb._pinned_rows(conn) if pin_gate is None else None,
+            "watermark": watermark,
+        }
+    )
     try:
-        yield conn
-    except Exception:
-        # SQLite may already have auto-rolled-back (EIO, contention, corruption);
-        # don't let this secondary failure shadow the real one.
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("ROLLBACK")
-        raise
-    else:
         try:
-            _execute_boundary_with_retry(conn, "COMMIT")
+            yield conn
         except Exception:
-            # COMMIT exhausted retries with the txn still open; roll back so the
-            # connection isn't poisoned for the next BEGIN IMMEDIATE.
+            # SQLite may already have auto-rolled-back (EIO, contention, corruption);
+            # don't let this secondary failure shadow the real one.
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
             raise
-        # Post-commit torn-extend check — raise now rather than silently corrupt.
-        _check_file_length_invariant(conn)
+        else:
+            try:
+                # Still inside the open transaction: a pin change with no
+                # authoritative event aborts the COMMIT and rolls everything back.
+                _kb._guard_pin_events(conn)
+                _execute_boundary_with_retry(conn, "COMMIT")
+            except Exception:
+                # COMMIT exhausted retries with the txn still open; roll back so the
+                # connection isn't poisoned for the next BEGIN IMMEDIATE.
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("ROLLBACK")
+                raise
+            # Post-commit torn-extend check — raise now rather than silently corrupt.
+            # Success path only: running it from ``finally`` would also fire on a
+            # rollback and could mask PinEventRequired with an IOError.
+            _check_file_length_invariant(conn)
+    finally:
+        _kb._PIN_TXN_BEFORE.reset(_pin_token)
+        _clear_pin_gate(conn, pin_gate)
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

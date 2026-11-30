@@ -585,7 +585,9 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     provider = getattr(args, "provider", None)
     try:
         with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+            ok = kb.set_model_override(
+                conn, args.task_id, model, provider=provider, source="kanban-cli"
+            )
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
@@ -926,6 +928,10 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
                                  f"--force to close its run and complete anyway.")
+                return False
+            except kb.ArtifactPreservationError as artifact_err:
+                fail_msg[tid] = (f"cannot complete {tid}: {artifact_err}. Nothing changed and the "
+                                 f"workspace was kept; fix the storage error and re-run.")
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "

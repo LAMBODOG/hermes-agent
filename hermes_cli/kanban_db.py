@@ -1019,6 +1019,296 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return model, provider
 
 
+class PinEventRequired(RuntimeError):
+    """A pin column changed inside a transaction that recorded no
+    ``model_override_set`` event for that task.
+
+    2026-11-26, board bank-readiness, ``t_cbd5e69e``: the pin was cleared to
+    NULL and later rewritten to the card's own builder family. Both writes
+    had an event, but the event named only the new value, so a reviewer
+    could not tell a transition clear from a deliberate re-pin — and the
+    dispatcher served whatever the column held. A cleared pin with no event
+    at all is the same defect. The guard below makes that state
+    uncommittable: a writer that changes the pin must emit the event (with
+    ``previous`` and ``source``) in the same transaction, and a status
+    transition never touches the columns.
+    """
+
+
+# task id -> (model, provider) read at the start of the write transaction.
+_PIN_TXN_BEFORE: ContextVar[Optional[dict]] = ContextVar("kanban_pin_txn_before", default=None)
+
+
+def _pin_columns(conn: sqlite3.Connection, task_id: str) -> Optional[tuple]:
+    row = conn.execute(
+        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return (row["model_override"], row["provider_override"])
+
+
+def _pinned_rows(conn: sqlite3.Connection) -> dict:
+    """``task id -> (model, provider)`` for the rows that currently carry a pin.
+
+    This runs inside ``BEGIN IMMEDIATE``, so it holds the board's global write
+    lock: bank-readiness holds ~6k tasks (258k events) with 4,166 pinned rows,
+    and this full scan costs a median 7.2 ms. It is therefore not taken on every
+    write — ``write_txn`` takes it only when the transaction names a pin column
+    (see ``PinSnapshotGate``). Do not narrow this query to "help": two thirds of
+    the board is pinned, and the guard must see every pinned row.
+
+    ``execute`` returning a cursor-less object — which the ``write_txn``
+    busy-retry doubles do, by design — yields an empty snapshot rather than an
+    ``AttributeError``. A double that never returns rows has no pin state to
+    guard; the real connection always returns a cursor.
+    """
+    cur = conn.execute(
+        "SELECT id, model_override, provider_override FROM tasks "
+        "WHERE model_override IS NOT NULL OR provider_override IS NOT NULL"
+    )
+    if cur is None or not hasattr(cur, "fetchall"):
+        return {}
+    return {
+        row["id"]: (row["model_override"], row["provider_override"]) for row in cur.fetchall()
+    }
+
+
+def _events_watermark(conn: sqlite3.Connection) -> int:
+    """Highest ``task_events`` rowid at BEGIN; any higher id is this txn's own."""
+    cur = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events")
+    row = cur.fetchone() if cur is not None and hasattr(cur, "fetchone") else None
+    return row[0] if row else 0
+
+
+# A statement can only move or read a pin by naming one of the pin columns:
+# SQLite has no positional ``SET``, and the kernel's own INSERTs list their
+# columns. ``write_txn`` uses that to skip the pin snapshot entirely for the
+# transactions that cannot touch a pin (see PinSnapshotGate).
+_PIN_COLUMN_MARKERS = ("model_override", "provider_override")
+
+
+class PinSnapshotGate:
+    """Materialize the pin snapshot only if a statement can touch a pin.
+
+    ``write_txn`` installs this as the connection's SQLite trace callback. The
+    callback fires BEFORE each statement executes, so the first statement that
+    names ``model_override``/``provider_override`` is the last moment the
+    pre-write pin state is still readable: the snapshot is taken there, and
+    never again.
+
+    A transaction that never names those columns — a claim CAS, a status flip,
+    a comment insert, i.e. almost every write — takes no snapshot at all. On
+    bank-readiness (5,968 tasks, 4,166 of them pinned) that scan is a median
+    7.2 ms held *inside* ``BEGIN IMMEDIATE``, so skipping it is the point.
+
+    Two properties this must not lose:
+
+    * A transaction that DOES move a pin still pays for a real full scan. The
+      pinned-row read is deliberately not narrowed: the guard has to see every
+      pinned row, not the subset an index would return.
+    * The gate can only fail safe. ``snapshot()`` returns ``None`` when nothing
+      pin-shaped ran (the guard is a no-op); if the snapshot itself could not be
+      taken it re-raises instead, because a guard that cannot evaluate must
+      never read as "nothing changed".
+
+    The callback must set its state BEFORE running the snapshot SELECT: that
+    SELECT is traced too, so a callback that queried the connection without
+    arming its own state first would recurse (measured: exactly one nested
+    invocation, killed by the state check).
+    """
+
+    UNSEEN = "unseen"
+    TAKING = "taking"
+    TAKEN = "taken"
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self.state = self.UNSEEN
+        self.pins: Optional[dict] = None
+        self.error: Optional[BaseException] = None
+        # Every traced statement, in order. Cheap (a list append per statement)
+        # and the only non-invasive way to prove afterwards that the hook was
+        # removed from the connection and that a transaction issued no scan.
+        self.statements: list[str] = []
+
+    def __call__(self, sql: str) -> None:
+        self.statements.append(sql)
+        if self.state != self.UNSEEN:
+            return
+        window = sql.lower()
+        if not any(marker in window for marker in _PIN_COLUMN_MARKERS):
+            return
+        self.state = self.TAKING
+        try:
+            self.pins = _pinned_rows(self._conn)
+        except Exception as exc:  # noqa: BLE001 — surfaced by snapshot(), never swallowed
+            self.error = exc
+        self.state = self.TAKEN
+
+    @property
+    def fired(self) -> bool:
+        """Whether a statement that can touch a pin has already run."""
+        return self.state != self.UNSEEN
+
+    def snapshot(self) -> Optional[dict]:
+        """Pre-write ``{task id: (model, provider)}``, or ``None`` for a no-op guard."""
+        if self.state == self.UNSEEN:
+            return None
+        if self.error is not None:
+            raise self.error
+        if self.state != self.TAKEN:
+            raise RuntimeError("pin snapshot gate read while the snapshot was being taken")
+        return self.pins
+
+
+def active_pin_gate() -> Optional[PinSnapshotGate]:
+    """The gate ``write_txn`` installed for the open transaction, if any.
+
+    Exposed for instrumentation: a statement probe that replaces the connection's
+    trace callback can forward to this gate instead of disabling it.
+    """
+    before = _PIN_TXN_BEFORE.get()
+    if not before:
+        return None
+    return before.get("gate")
+
+
+def _row_inserted_this_txn(conn: sqlite3.Connection, task_id: str, watermark: int) -> bool:
+    """Whether this task row was INSERTed inside the open transaction.
+
+    ``create_task`` writes its initial pin in the INSERT itself and records a
+    ``created`` event, not a ``model_override_set``: that is a pin coming into
+    existence with a row, not a pin rewritten on an existing row. The ``created``
+    event shares the transaction's rowid window, which is how we tell the two
+    apart without snapshotting every unpinned row.
+    """
+    cur = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ? LIMIT 1",
+        (task_id, watermark),
+    )
+    if cur is None or not hasattr(cur, "fetchone"):
+        return False
+    return cur.fetchone() is not None
+
+
+def _pin_events_this_txn(conn: sqlite3.Connection, task_id: str, watermark: int) -> list:
+    """``model_override_set`` payloads inserted since this transaction began.
+
+    ``_append_event`` stamps ``created_at`` with ``time.time()``, which can
+    precede the transaction start, so the clock is not a bound. The rowid
+    watermark captured at BEGIN is: an event with a higher id was written
+    inside this transaction.
+    """
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'model_override_set' "
+        "AND id > ? ORDER BY id",
+        (task_id, watermark),
+    ).fetchall()
+    out = []
+    for (payload,) in rows:
+        try:
+            rec = json.loads(payload) if payload else None
+        except (ValueError, TypeError):
+            rec = None
+        out.append(rec if isinstance(rec, dict) else {})
+    return out
+
+
+def _guard_pin_events(conn: sqlite3.Connection) -> None:
+    """Refuse to commit a pin change that has no authoritative event.
+
+    Runs inside the still-open write transaction, so a refusal rolls the
+    clear back with everything else. A change that DID emit
+    ``model_override_set`` must name ``previous`` (the value it replaced)
+    and ``source`` (who wrote it) — a payload of ``{model, provider}``
+    alone is how the t_cbd5e69e clear and the deepseek rewrite became
+    indistinguishable.
+
+    The gate short-circuit below is what keeps a correctness guard off the
+    write path of every unrelated transaction: ``_PIN_TXN_BEFORE["gate"]`` is
+    ``None`` in this dict when the connection had no trace hook (test doubles)
+    and ``before["pins"]`` was then taken eagerly, exactly as before.
+    """
+    before = _PIN_TXN_BEFORE.get()
+    if not before:
+        return
+    watermark = before["watermark"]
+    gate = before.get("gate")
+    if gate is not None:
+        # ``snapshot()`` returns None when no statement in this transaction
+        # named a pin column, i.e. no pin can have moved: return before the
+        # full-table read, which is the entire saving.
+        pins = gate.snapshot()
+        if pins is None:
+            return
+    else:
+        pins = before["pins"]
+    after = _pinned_rows(conn)
+    changed = []
+    for tid in set(pins) | set(after):
+        old = pins.get(tid, (None, None))
+        new = after.get(tid)
+        if new is None:
+            # Not pinned any more: either cleared in this transaction or the
+            # row itself was deleted. A deleted task is not a pin rewrite.
+            new = _pin_columns(conn, tid)
+            if new is None:
+                continue
+            if new == (None, None) and old == (None, None):
+                continue
+        elif old == (None, None) and new != (None, None):
+            # A pin that came into existence on a row that already existed in
+            # this transaction. A row INSERTed with its pin (create_task) is not
+            # a rewrite: its pin arrived with the row, and the `created` event
+            # carries it.
+            if _row_inserted_this_txn(conn, tid, watermark):
+                continue
+        if old == new:
+            continue
+        changed.append((tid, old, new))
+    for tid, old, new in changed:
+        events = _pin_events_this_txn(conn, tid, watermark)
+        if not events:
+            raise PinEventRequired(
+                f"pin on {tid} changed {old} -> {new} with no model_override_set "
+                f"event in this transaction; a cleared pin with no event is the bug"
+            )
+        last = events[-1]
+        if "previous" not in last or "source" not in last:
+            raise PinEventRequired(
+                f"model_override_set on {tid} omits previous/source: {last}"
+            )
+        if (last.get("model"), last.get("provider")) != new:
+            raise PinEventRequired(
+                f"model_override_set on {tid} records {(last.get('model'), last.get('provider'))} "
+                f"but the row holds {new}"
+            )
+        expected_previous = {"model": old[0], "provider": old[1]}
+        if last.get("previous") != expected_previous:
+            raise PinEventRequired(
+                f"model_override_set on {tid} records previous {last.get('previous')} "
+                f"but the pin it replaced was {expected_previous}"
+            )
+
+
+def dispatcher_model(conn: sqlite3.Connection, task_id: str) -> dict:
+    """The model/provider the dispatcher would spawn this task with.
+
+    This is the column the spawn path reads
+    (``gateway.session_kanban.build_kanban_policy`` copies
+    ``task.model_override`` / ``task.provider_override`` into the worker
+    policy). A pin survives every status transition, so this equals the
+    last value ``set_model_override`` wrote.
+    """
+    row = conn.execute(
+        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(task_id)
+    return {"model": row["model_override"], "provider": row["provider_override"]}
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1486,15 +1776,32 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    source: Optional[str] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry).
+
+    ``source`` names the writer on the ``model_override_set`` event. The
+    event also carries ``previous`` — the pin this write replaced — so a
+    clear and a re-pin are distinguishable in the log. Omitting ``source``
+    records ``"unspecified"`` rather than omitting the field: a payload
+    without it is how a silent reset hid (t_cbd5e69e, 2026-11-26).
+    """
     model, provider = _validate_model_override(model, provider)
+    previous = _pin_columns(conn, task_id)
+    if previous is None:
+        return False
+    payload = {
+        "model": model,
+        "provider": provider,
+        "previous": {"model": previous[0], "provider": previous[1]},
+        "source": (source or "").strip() or "unspecified",
+    }
     return _set_task_override(
         conn, task_id,
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", {"model": model, "provider": provider},
+        "model_override_set", payload,
         ("model_override", "provider_override"), archived_msg="cannot set model override",
     )
 
