@@ -106,7 +106,11 @@ KANBAN_COMPLETE_SCHEMA = _schema(
         "in ``artifacts`` — the gateway notifier will upload them as "
         "native attachments to the human who subscribed to the task, "
         "so the deliverable lands in their chat alongside the summary "
-        "instead of being a path they have to fetch by hand."
+        "instead of being a path they have to fetch by hand. An "
+        "orchestrator may also close a moot triage card "
+        "(superseded/duplicate/obsolete) this way — the evidence rule "
+        "still applies, and a triage card with unfinished parents is "
+        "refused (unblock it to parent-gated todo, or archive it)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -529,12 +533,15 @@ KANBAN_UNBLOCK_SCHEMA = _schema(
     "kanban_unblock",
     (
         "Unblock a Kanban task. It moves to ready when all parents are done, "
-        "or todo while any parent remains open. Orchestrator-only — only "
+        "or todo while any parent remains open. A blocked, scheduled or "
+        "triage task is accepted: triage is the block-loop breaker's parking "
+        "spot, has no resume phase, and lands on ready/todo with an "
+        "'unblocked' event naming from_status=triage. Orchestrator-only — only "
         "profiles with the kanban toolset can unblock routed work; "
         "dispatcher-spawned task workers never see this tool."
     ),
     {
-        "task_id": _prop("string", "Blocked task id to move to ready or parent-gated todo."),
+        "task_id": _prop("string", "Blocked, scheduled or triage task id to move to ready or parent-gated todo."),
     },
     ["task_id"],
 )

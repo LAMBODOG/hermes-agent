@@ -123,7 +123,10 @@ DEFAULT_WORKFLOW = Workflow(
         Column("done", "Done", "✓"),
     ),
     manual=_frozen_manual({
-        "triage": ("todo", "ready"),
+        # triage's documented exits (t_28cf3e09): todo (specifier / specify), ready
+        # (orchestrator / unblock), done (a card the orchestrator rules moot —
+        # complete_task accepts it with a summary).
+        "triage": ("todo", "ready", "done"),
         "todo": ("triage", "scheduled", "ready"),
         "scheduled": ("triage", "todo", "ready"),
         "ready": ("triage", "todo", "scheduled", "blocked", "review", "done"),

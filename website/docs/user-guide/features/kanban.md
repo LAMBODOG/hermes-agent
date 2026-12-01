@@ -431,6 +431,24 @@ parent, missing input, unmet capability) before unblocking, or raise
 `BLOCK_RECURRENCE_LIMIT` if the loop is expected.
 :::
 
+### Getting a task out of `triage`
+
+`triage` is a queue, and every queue has a supported exit — none of these need a
+raw board write, and each one records its own event:
+
+| Exit | Who | Effect |
+| --- | --- | --- |
+| `hermes kanban specify <id>` / the specifier profile | specifier | Rewrites the card into a runnable spec and moves it to `todo` |
+| `hermes kanban unblock <id>` (`kanban_unblock`) | orchestrator | `triage` → `ready`, or `todo` while a parent is unfinished; records an `unblocked` event naming `from_status=triage` |
+| `hermes kanban complete <id> --result "..."` (`kanban_complete`) | orchestrator | Closes a card you rule moot (superseded, duplicated, obsolete); the usual "no evidence" refusal still applies, and a card with unfinished parents is refused |
+| `hermes kanban archive <id>` | operator | Terminal: takes any status, including a moot card whose parents are unfinished |
+
+`triage` has no resume phase and no live run, so an unblock lands on the
+parent-gated phase directly (`ready`/`todo`) rather than restoring a previous
+one. The recurrence counter still survives the unblock: an orchestrator unblock
+is a deliberate one-shot, and only a successful `complete` clears the loop's
+memory.
+
 ## Enabling tools for a chat profile
 
 The Desktop Kanban plugin displays the board; it does not grant the chat agent
@@ -473,7 +491,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_attachments` | List a task's attachments. | — |
 | `kanban_create` | (Orchestrators) fan out into child tasks with an `assignee`, optional `parents`, `skills`, etc. Returns `gated: true` + `gated_by` when an open parent parked the new card in `todo`. | `title`, `assignee` |
 | `kanban_link` | (Orchestrators) add a `parent_id → child_id` dependency edge after the fact. Returns `gated: true` when the child was `ready` and got demoted back to `todo` because the parent is not done — the child will only run after the parent completes. Refused with `child is already running` when the child is already claimed — an edge added after the claim cannot serialise the run (a worker may still link its *own* running card ahead of a `kind=dependency` block). | `parent_id`, `child_id` |
-| `kanban_unblock` | (Orchestrators) restore a blocked task to its source phase (`review` or `ready`), or `todo` while a parent remains open. | `task_id` |
+| `kanban_unblock` | (Orchestrators) restore a blocked, scheduled or `triage` task to its source phase (`review` or `ready`), or `todo` while a parent remains open. | `task_id` |
 
 A typical worker turn looks like:
 

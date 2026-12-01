@@ -2602,12 +2602,14 @@ def complete_task(
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
 ) -> bool:
-    """``running|ready|blocked|review -> done``; records ``result``.
+    """``running|ready|blocked|review|triage -> done``; records ``result``.
 
     ``ready`` is accepted for manual CLI completion, ``review`` for human
-    approval. A ``running`` task under a live claim is only completed with
-    proof of ownership (``expected_run_id``) or ``force=True`` (explicit
-    operator override) — otherwise :class:`LiveClaimError`, the same fence
+    approval, ``triage`` for a card the orchestrator rules moot (superseded,
+    duplicated, obsolete) — the queue's second supported exit, so no card can
+    only be cleared by a raw board write. A ``running`` task under a live
+    claim is only completed with proof of ownership (``expected_run_id``) or
+    ``force=True`` (explicit operator override) — otherwise :class:`LiveClaimError`, the same fence
     :func:`request_review` applies. With no active run the handoff fields survive via
     :func:`_synthesize_ended_run`. ``summary`` (defaults to ``result``) and
     ``metadata`` land on the closing run for :func:`build_worker_context`.
@@ -2661,7 +2663,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
+                   AND status IN ('running', 'ready', 'blocked', 'review', 'triage')
                 """
         params: tuple = (result, now, task_id)
         if expected_run_id is not None:
@@ -3514,17 +3516,27 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    """``blocked``/``scheduled``/``triage`` -> its resumable phase (parent re-gated;
+    ``review`` when that is where it left off), closing any leaked run first.
+
+    ``triage`` is the unblock-loop breaker's parking spot (:func:`block_task` past
+    :data:`BLOCK_RECURRENCE_LIMIT` same-kind re-blocks) and the specifier's queue
+    (:func:`specify_triage_task`). It has no resume phase and no live run, so it
+    lands on the parent-gated phase (``ready``, or ``todo`` while a parent is
+    open) with an ``unblocked`` event naming ``from_status='triage'``. Without
+    this branch the only escape from ``triage`` was a raw board write, which
+    bypasses the event log and run accounting.
+    """
     now = int(time.time())
     with write_txn(conn):
+        source_status = _task_status(conn, task_id)
         resume_status = (
             _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
+            if source_status == "blocked"
             else "ready"
         )
         _reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
+            conn, task_id, statuses=("blocked", "scheduled", "triage"), now=now,
             note="invariant recovery on unblock",
         )
         # Re-gate on parent completion before restoring the source phase.
@@ -3542,18 +3554,19 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL "
-            "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
+            "WHERE id = ? AND status IN ('blocked', 'scheduled', 'triage')", (new_status, task_id),
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        payload = None
+        if source_status == "triage":
+            # Name the exit in the event: an auditor reading the log sees the
+            # card left the queue with a ``from_status`` no other path produces.
+            payload = {"status": new_status, "resume_status": resume_status,
+                       "from_status": "triage"}
+        elif new_status != "ready" or resume_status != "ready":
+            payload = {"status": new_status, "resume_status": resume_status}
+        _append_event(conn, task_id, "unblocked", payload)
         return True
 
 
