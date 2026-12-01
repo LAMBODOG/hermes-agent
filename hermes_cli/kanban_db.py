@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- triage exit (#110339, #116170): the documented lifecycle and its two minimal branch points live in the module that owns the lifecycle; growth is 13 net lines, no unrelated code touched
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
