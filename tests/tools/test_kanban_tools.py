@@ -1034,6 +1034,108 @@ def test_worker_unblock_rejects_foreign_task_id(worker_env):
         conn.close()
 
 
+def _park_in_triage(conn, kb) -> str:
+    """Park a card in ``triage`` the only way the kernel parks one: the
+    same-kind re-block that trips ``BLOCK_RECURRENCE_LIMIT``."""
+    tid = kb.create_task(conn, title="triage-me", assignee="worker")
+    kb.block_task(conn, tid, reason="x", kind="capability")
+    kb.unblock_task(conn, tid)
+    conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+    conn.commit()
+    kb.claim_task(conn, tid, claimer="worker")
+    kb.block_task(conn, tid, reason="x", kind="capability")
+    assert kb.get_task(conn, tid).status == "triage"
+    return tid
+
+
+def _orchestrator_home(monkeypatch, tmp_path):
+    """An orchestrator profile: kanban tools enabled, no HERMES_KANBAN_TASK."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "orchestrator")
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    return kb
+
+
+def test_orchestrator_unblock_escapes_triage(monkeypatch, tmp_path):
+    """Measured 2026-12-01: ``kanban_unblock`` answered "not blocked or unknown"
+    for a triage card, so the only way out was a raw board write. The tool now
+    moves it, and the ``unblocked`` event names where it came from."""
+    kb = _orchestrator_home(monkeypatch, tmp_path)
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        tid = _park_in_triage(conn, kb)
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_unblock({"task_id": tid}))
+    assert d["ok"] is True, d
+    assert d["status"] == "ready"
+
+    conn = kbc.connect()
+    try:
+        assert kb.get_task(conn, tid).status == "ready"
+        exits = [e for e in kb.list_events(conn, tid) if e.kind == "unblocked"]
+        assert exits[-1].payload["from_status"] == "triage"
+    finally:
+        conn.close()
+
+
+def test_orchestrator_complete_closes_a_triage_card(monkeypatch, tmp_path):
+    """Measured 2026-12-01: ``kanban_complete`` answered "unknown id, stale run,
+    or already terminal" for a triage card. A moot card can now be closed."""
+    kb = _orchestrator_home(monkeypatch, tmp_path)
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        tid = _park_in_triage(conn, kb)
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_complete({
+        "task_id": tid, "summary": "moot: superseded by the follow-up card"}))
+    assert d["ok"] is True, d
+
+    conn = kbc.connect()
+    try:
+        assert kb.get_task(conn, tid).status == "done"
+    finally:
+        conn.close()
+
+
+def test_worker_unblock_rejects_a_triage_card(worker_env):
+    """The new triage branch does not widen the authorisation boundary: a
+    dispatcher-spawned worker is still refused by the orchestrator-only gate."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        other = _park_in_triage(conn, kb)
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    err = json.loads(kt._handle_unblock({"task_id": other})).get("error", "")
+    assert "orchestrator-only" in err or "refusing to mutate" in err, (
+        f"expected worker-rejection error, got {err}"
+    )
+
+    conn = kbc.connect()
+    try:
+        assert kb.get_task(conn, other).status == "triage"
+    finally:
+        conn.close()
+
+
 def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     """Orchestrator profiles (no HERMES_KANBAN_TASK) can still complete
     any task via explicit task_id. The check only applies to workers."""
