@@ -144,6 +144,14 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    quarantined: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` blocked BEFORE any spawn because the card's workspace cannot
+    boot a worker at all (a top-level file shadowing a stdlib module). Sticky and
+    operator-actionable: the file must be renamed, so the retry budget is untouched
+    (#SHA-5738, t_152b1337)."""
+    boot_failures: list[str] = field(default_factory=list)
+    """Task ids whose open run was given a non-empty ``error`` because the worker died
+    inside the launch window with no output — the silent-spawn-death signature."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -1149,6 +1157,118 @@ def _classify_dead_worker_exit(
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
+_BOOT_FAILURE_WINDOW_DEFAULT_SECONDS = 120
+_BOOT_FAILURE_PREFIX = "boot failure:"
+_BOOT_FAILURE_ERROR_MAX = 500
+_BOOT_FAILURE_MERGED_MAX = 1000
+
+
+def _resolve_boot_failure_window_seconds() -> int:
+    """Launch window in which a dead worker counts as a BOOT failure.
+
+    ``HERMES_KANBAN_BOOT_FAILURE_SECONDS`` overrides; ``0`` disables the booking.
+    """
+    return _kb._env_int("HERMES_KANBAN_BOOT_FAILURE_SECONDS", _BOOT_FAILURE_WINDOW_DEFAULT_SECONDS)
+
+
+def _boot_stderr_tail(task_id: str, board: Optional[str] = None, *, limit: int = 600) -> str:
+    """The captured stderr of a worker that died at start, chrome stripped.
+
+    The worker log is the child's merged stdout+stderr, so an interpreter-start death
+    leaves its traceback there even though the worker itself never wrote a log line.
+    """
+    try:
+        raw = _kb.read_worker_log(task_id, tail_bytes=8000, board=board) or ""
+    except Exception:  # a missing/unreadable log must not stop the booking
+        return ""
+    noise = _log_noise_prefixes()
+    lines = []
+    for line in raw.splitlines():
+        cleaned = _LOG_CHROME.sub("", line).strip()
+        if cleaned and not cleaned.startswith(noise):
+            lines.append(cleaned)
+    return " ".join(lines)[-limit:]
+
+
+def book_boot_failures(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
+    """Give a boot-dead worker's OPEN run a non-empty ``error``; returns the task ids booked.
+
+    A worker killed during interpreter startup — a workspace file shadowing the stdlib, a
+    broken interpreter — never reaches the board and never writes an exit trailer, so
+    ``_reclaim_dead_workers``' launch-window grace skips it and the card keeps ``running``
+    with a NULL ``error`` / NULL ``outcome`` run row: the "silent spawn death" that
+    t_152b1337 mis-attributed to engine pins across runs 13691/13707/13710 (#SHA-5738).
+
+    Inside the window, a dead host-local PID whose run is still open and silent gets its
+    captured stderr written to ``task_runs.error`` plus a ``boot_failure`` event. Status,
+    claim and run stay untouched — ``detect_crashed_workers`` owns the reclaim, and it
+    merges this note into the error it finally closes the row with (``_boot_noted_error``).
+    """
+    window = _resolve_boot_failure_window_seconds()
+    if window <= 0:
+        return []
+    now = int(time.time())
+    host_prefix = _kb._host_prefix()
+    rows = conn.execute(
+        "SELECT t.id, t.worker_pid, t.worker_started_at, t.claim_lock, t.current_run_id, "
+        "       r.started_at AS run_started_at, r.error AS run_error, r.ended_at AS run_ended_at "
+        "FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running' AND t.worker_pid IS NOT NULL"
+    ).fetchall()
+    booked: list[str] = []
+    for row in rows:
+        if not (row["claim_lock"] or "").startswith(host_prefix):
+            continue
+        if row["run_ended_at"] is not None or row["run_error"]:
+            continue
+        started = _kb._to_epoch(row["run_started_at"]) or _kb._to_epoch(_kb._row_get(row, "worker_started_at"))
+        if started is None:
+            continue
+        elapsed = now - started
+        if elapsed < 0 or elapsed > window:
+            continue
+        pid = int(row["worker_pid"])
+        if _worker_alive(pid, _kb._row_get(row, "worker_started_at")):
+            continue
+        tail = _boot_stderr_tail(row["id"], board)
+        error = (
+            f"{_BOOT_FAILURE_PREFIX} worker pid {pid} died {elapsed}s after start with no output"
+            + (f" — stderr: {tail}" if tail else " (no worker log captured)")
+        )[:_BOOT_FAILURE_ERROR_MAX]
+        with _kb.write_txn(conn):
+            updated = conn.execute(
+                "UPDATE task_runs SET error = ? WHERE id = ? AND ended_at IS NULL AND error IS NULL",
+                (error, int(row["current_run_id"])),
+            ).rowcount
+            if updated != 1:
+                continue
+            _kb._append_event(conn, row["id"], "boot_failure", {
+                "pid": pid,
+                "elapsed_seconds": elapsed,
+                "window_seconds": window,
+                "stderr_tail": tail,
+            }, run_id=int(row["current_run_id"]))
+        booked.append(row["id"])
+    return booked
+
+
+def _boot_noted_error(conn: sqlite3.Connection, task_id: str, error_text: str) -> str:
+    """Prepend a booked boot-failure note so the stderr survives the reclaim.
+
+    ``book_boot_failures`` writes the boot stderr one tick earlier (inside the launch-window
+    grace); the reclaim's own text is what finally closes the run row, so without this merge
+    the evidence would be replaced by a bare ``pid N not alive``.
+    """
+    run_id = _kb._current_run_id(conn, task_id)
+    if run_id is None:
+        return error_text
+    row = conn.execute("SELECT error FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
+    prior = (row["error"] if row else "") or ""
+    if not prior.startswith(_BOOT_FAILURE_PREFIX):
+        return error_text
+    return f"{prior} | {error_text}"[:_BOOT_FAILURE_MERGED_MAX]
+
+
 @dataclass
 class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
@@ -1209,7 +1329,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
+                error=_boot_noted_error(conn, row["id"], dead.error_text),
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
@@ -2050,6 +2170,21 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _quarantine_workspace_defect(
+    conn: sqlite3.Connection, task_id: str, reason: str, result: DispatchResult,
+) -> None:
+    """Block a card whose workspace cannot boot a worker at all, naming the offending file.
+
+    ``kind='needs_input'`` is deliberate: the card needs a HUMAN to rename the file, and the
+    sticky kind stops ``recompute_ready`` from promoting it back into the same import crash.
+    The refusal also lands as a comment so the card thread shows the defect without a log dig.
+    """
+    _kb.block_task(conn, task_id, reason=reason, kind="needs_input")
+    with _kb.write_txn(conn):
+        _kb._insert_comment(conn, task_id, "dispatcher", f"QUARANTINED — {reason}", int(time.time()))
+    result.quarantined.append((task_id, reason))
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2148,6 +2283,7 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+    from hermes_cli.kanban_worker_preflight import WorkspaceStdlibShadowError
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
@@ -2160,6 +2296,14 @@ def _dispatch_lane_task(
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
         return True
+    except WorkspaceStdlibShadowError as exc:
+        # A workspace that shadows a stdlib module cannot boot ANY worker (the child's cwd
+        # is the workspace, so sys.path[0] is the workspace and the stdlib import dies at
+        # interpreter start): every retry fails identically. Quarantine the card — blocked,
+        # the offending file named, retry budget untouched — instead of looping
+        # ready -> silent crash -> ready (#SHA-5738, t_152b1337).
+        _quarantine_workspace_defect(conn, claimed.id, str(exc), result)
+        return False
     except Exception as exc:
         from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
         from tools.process_registry import RestartSafeScopeUnavailable
@@ -2191,6 +2335,10 @@ def _run_reclaim_phase(
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    # Book a boot-dead worker's captured stderr on its run row BEFORE the crash sweep:
+    # inside the launch-window grace the sweep skips the row entirely, and a NULL error
+    # on a ``running`` card is what made t_152b1337's three dead workers invisible.
+    result.boot_failures = book_boot_failures(conn, board=board)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
@@ -2693,8 +2841,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
-    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
+    from hermes_cli.kanban_worker_preflight import refuse_stdlib_shadowed_workspace, refuse_unresolved_model
     refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
+    # A workspace file named after a stdlib module shadows it for the WORKER's own interpreter
+    # (the child's cwd is the workspace), so every worker dies at import before it can log
+    # (#SHA-5738). Refuse here, before a worker exists, so the card is quarantined with the
+    # file named instead of being respawned into the same crash.
+    refuse_stdlib_shadowed_workspace(task, workspace, board)
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 

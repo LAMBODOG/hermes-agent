@@ -154,3 +154,69 @@ def missing_model_detail(profile, home):
     root = profile_root_for_env_home(str(home), Path(home))
     return (f"No model configured for profile {profile}; pin one on this card with `hermes kanban set-model`, "
             f"or run `hermes -p {profile} model` with HERMES_HOME={root}")
+
+
+class WorkspaceStdlibShadowError(RuntimeError):
+    """The card's workspace shadows a standard library module, so no worker can boot in it.
+
+    A worker runs with its workspace as the process cwd, so ``sys.path[0]`` IS the
+    workspace: a top-level ``enum.py`` (or an ``enum/`` package) shadows the stdlib's
+    ``enum``, and the first stdlib module that imports it — ``socket`` via ``re`` — dies
+    with ``AttributeError: module 'enum' has no attribute 'global_enum'`` before the worker
+    can write a single log line. That is a WORKSPACE defect, not a task failure: no retry can
+    heal it, so the dispatcher quarantines the card (blocked, the file named) rather than
+    spending the retry budget on identical import crashes.
+    """
+
+
+def shadowing_stdlib_modules(workspace) -> dict[str, str]:
+    """``{workspace entry: shadowed module}`` for a workspace that cannot import stdlib.
+
+    A top-level ``*.py`` file, or a directory carrying an ``__init__.py``, whose basename is a
+    stdlib or builtin module name. ``{}`` when the workspace is missing, is not a directory, or
+    is clean. Private entries (``_foo.py``, ``__init__.py``) cannot shadow anything importable.
+    """
+    import sys
+    from pathlib import Path
+
+    root = Path(workspace)
+    if not root.is_dir():
+        return {}
+    known = set(sys.stdlib_module_names) | set(sys.builtin_module_names)
+    shadowing: dict[str, str] = {}
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(('.', '_')):
+            continue
+        if entry.is_file() and entry.suffix == '.py':
+            name = entry.stem
+        elif entry.is_dir() and (entry / '__init__.py').is_file():
+            name = entry.name
+        else:
+            continue
+        if name in known:
+            shadowing[entry.name] = name
+    return shadowing
+
+
+def refuse_stdlib_shadowed_workspace(task, workspace: str, board: str | None) -> None:
+    """Raise ``WorkspaceStdlibShadowError`` naming every offending entry, before a worker exists.
+
+    The dispatcher's pre-spawn companion to :func:`refuse_unresolved_model`: same call site
+    (``_default_spawn``), same reason (a refusal recorded on the card beats three silent spawn
+    deaths — #SHA-5738, t_152b1337, runs 13691/13707/13710).
+    """
+    from hermes_cli.kanban_worker_log import open_task_worker_log
+
+    shadowing = shadowing_stdlib_modules(workspace)
+    if not shadowing:
+        return
+    named = ', '.join(f'`{name}` (shadows `{module}`)' for name, module in sorted(shadowing.items()))
+    message = (
+        f"workspace {workspace} shadows a standard library module: {named}. A worker runs with the "
+        f"workspace as its cwd, so `sys.path[0]` is the workspace and the stdlib import fails at "
+        f"interpreter start — every worker dies before it can log. Rename the file(s) "
+        f"(e.g. `enum.py` -> `enum_cards.py`), then unblock this card."
+    )
+    with open_task_worker_log(task, board) as log:
+        log.write(f"Kanban worker refused: {message}\n".encode())
+    raise WorkspaceStdlibShadowError(message)

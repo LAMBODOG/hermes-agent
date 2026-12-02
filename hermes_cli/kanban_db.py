@@ -2702,13 +2702,24 @@ def release_stale_claims(
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
-        "       assignee "
+        "       assignee, status "
         "FROM tasks "
-        "WHERE status = 'running' AND claim_expires IS NOT NULL "
-        "  AND claim_expires < ?", (now,),
+        "WHERE claim_expires IS NOT NULL AND claim_expires < ? "
+        "  AND (status = 'running' "
+        "       OR (status IN ('review', 'ready') AND claim_lock IS NOT NULL))", (now,),
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
     for row in stale:
+        if row["status"] != "running":
+            # A ``review``/``ready`` row can hold a claim_lock with no worker at all: its run
+            # ended without the terminal call, or an operator edited the row. Both lane queries
+            # require ``claim_lock IS NULL``, so an expired lock parks the card FOREVER while
+            # every other sweep looks only at ``running`` — t_152b1337 sat in ``review`` for 2h
+            # behind exactly one (#SHA-5738). No worker to terminate and nothing to double-run,
+            # so this branch runs before the owner-recovery hold: only the dead claim is cleared.
+            if _release_expired_lane_claim(conn, row, now):
+                reclaimed += 1
+            continue
         if owner_reclaim_blocked(conn, row["id"]):
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
@@ -2781,6 +2792,35 @@ def release_stale_claims(
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
             )
     return reclaimed
+
+
+def _release_expired_lane_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> bool:
+    """Clear an expired claim on a ``review``/``ready`` row; True when one was released.
+
+    No worker is terminated and no failure is counted: these lanes are only claimed by a worker
+    that has already bound a PID (``_set_worker_pid``), so a lock here outlived its run without
+    its terminal call. The row's status is left exactly as it is — only the dead claim goes.
+    """
+    pid = _opt_int(row["worker_pid"])
+    pid_dead = pid is None or not _worker_alive(pid, _row_get(row, "worker_started_at"))
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL"
+            + (", worker_pid = NULL, worker_started_at = NULL" if pid_dead else "")
+            + " WHERE id = ? AND status = ? AND claim_lock IS ? "
+            "AND claim_expires IS NOT NULL AND claim_expires < ?",
+            (row["id"], row["status"], row["claim_lock"], now),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, row["id"], "stale_lane_claim_released", {
+            "stale_lock": row["claim_lock"],
+            "status": row["status"],
+            "claim_expires": _to_epoch(row["claim_expires"]),
+            "worker_pid": pid,
+            "now": now,
+        })
+    return True
 
 
 def _record_reclaim(
