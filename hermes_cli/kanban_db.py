@@ -3967,12 +3967,23 @@ def board_stats(conn: sqlite3.Connection) -> dict:
     )
 
     # Starvation visibility (SHA-5735): a review that waits is work already
-    # paid for. Report the oldest waiting review and how long it has waited,
-    # measured from when it entered the review lane (``requeued_at``) so a
-    # card's age on the board doesn't masquerade as review latency.
+    # paid for. Report the oldest review that is genuinely WAITING for a
+    # dispatcher slot, measured from when it entered the review lane
+    # (``requeued_at``) so a card's age on the board doesn't masquerade as
+    # review latency.
+    #
+    # A review whose worker holds a LIVE claim is in flight, not waiting:
+    # counting it would report the wrong card and inflate the wait, and it
+    # could mask a younger unclaimed review that is actually starving (the
+    # pre-fix line reported the oldest `review` row regardless of claims).
+    # An EXPIRED claim still counts as waiting — ``release_stale_claims``
+    # frees it on the next tick, so it is queued as of now.
     oldest_review = conn.execute(
         "SELECT id, COALESCE(requeued_at, created_at) AS ts FROM tasks "
-        "WHERE status = 'review' ORDER BY ts ASC, id ASC LIMIT 1"
+        "WHERE status = 'review' "
+        "  AND (claim_lock IS NULL OR (claim_expires IS NOT NULL AND claim_expires < ?)) "
+        "ORDER BY ts ASC, id ASC LIMIT 1",
+        (now,),
     ).fetchone()
     oldest_review_wait = (
         (now - int(oldest_review["ts"]))

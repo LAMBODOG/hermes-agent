@@ -176,6 +176,38 @@ def test_stats_report_the_oldest_waiting_review(kanban_home):
     assert stats.get("oldest_review_task_id") == oldest
 
 
+def test_stats_report_the_oldest_WAITING_review_not_one_already_in_flight(kanban_home):
+    """A review with a live claim is being served, not waiting.
+
+    The oldest-wait line must name the unclaimed review that is actually
+    starving for a slot, not a longer-lived review whose worker is already on
+    it — otherwise a busy review hides the starvation and the wait number lies.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        in_flight = kb.create_task(conn, title="review-being-served", assignee="reviewer")
+        _set_status(conn, in_flight, "review")
+        waiting = kb.create_task(conn, title="review-actually-waiting", assignee="reviewer")
+        _set_status(conn, waiting, "review")
+        conn.execute(
+            "UPDATE tasks SET claim_lock = 'scooby.local:7', claim_expires = ?, "
+            "created_at = ? WHERE id = ?",
+            (now + 600, now - 3600, in_flight),
+        )
+        conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (now - 120, waiting))
+        _set_queue_entry_clock(conn, in_flight, now - 3600)
+        _set_queue_entry_clock(conn, waiting, now - 120)
+        stats = kb.board_stats(conn)
+
+    assert stats.get("oldest_review_task_id") == waiting, (
+        "a claimed in-flight review masked the unclaimed review that is waiting"
+    )
+    assert stats.get("oldest_review_wait_seconds") is not None
+    assert stats["oldest_review_wait_seconds"] <= 200, (
+        "the wait reported an in-flight review's age, not the waiting one's"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. The stale-claim sweep clears expired claims on ready/review rows too
 # ---------------------------------------------------------------------------
