@@ -795,6 +795,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     project_id           TEXT,
     claim_lock           TEXT,
     claim_expires        INTEGER,
+    -- Epoch seconds when this row last (re-)entered a dispatchable lane
+    -- (ready/review). Dispatch breaks priority ties by oldest wait first, so a
+    -- card that was just reclaimed queues BEHIND cards already waiting at the
+    -- same priority instead of instantly re-taking the slot it leaked
+    -- (SHA-5735). NULL on legacy rows: dispatch falls back to ``created_at``.
+    requeued_at          INTEGER,
     tenant               TEXT,
     result               TEXT,
     idempotency_key      TEXT,
@@ -1221,17 +1227,17 @@ def create_task(
                     """
                     INSERT INTO tasks (
                         id, title, body, assignee, status, priority,
-                        created_by, created_at, workspace_kind, workspace_path,
+                        created_by, created_at, requeued_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
-                        created_by, now, workspace_kind, workspace_path,
+                        created_by, now, now, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
@@ -2046,6 +2052,9 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                         "UPDATE tasks SET status = ? WHERE id = ? AND status = 'todo'",
                         (resume_status, task_id),
                     )
+                # Promoted into the lane: it starts its wait clock now, so it
+                # cannot front-run cards already waiting at the same priority.
+                _stamp_requeued(conn, task_id)
                 _append_event(
                     conn, task_id, "promoted",
                     {"status": resume_status} if resume_status != "ready" else None,
@@ -2273,6 +2282,20 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
     return run_id
 
 
+def _stamp_requeued(conn: sqlite3.Connection, task_id: str, now: Optional[int] = None) -> None:
+    """Record that ``task_id`` (re-)entered a dispatchable lane just now.
+
+    Dispatch breaks same-priority ties by oldest wait first, so stamping here
+    is what stops a card the dispatcher just reclaimed from re-taking the slot
+    it leaked ahead of cards that were already waiting (SHA-5735). Caller holds
+    the write txn.
+    """
+    conn.execute(
+        "UPDATE tasks SET requeued_at = ? WHERE id = ?",
+        (int(now if now is not None else time.time()), task_id),
+    )
+
+
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
 ) -> int:
@@ -2354,6 +2377,7 @@ def release_stale_claims(
             )
             if cur.rowcount != 1:
                 continue
+            _stamp_requeued(conn, row["id"], now)
             run_id = _record_reclaim(
                 conn, row["id"], termination,
                 error=error,
@@ -2385,6 +2409,39 @@ def release_stale_claims(
                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
             )
+
+    # A row that is not ``running`` cannot own a claim, yet this sweep only
+    # looked at ``running`` rows: an expired claim left behind on a ``ready``
+    # or ``review`` row (worker died before the status flip, operator flipped
+    # the status by hand, ledger replay) made the row INVISIBLE to dispatch —
+    # ``_lane_rows`` skips every claimed row — so a waiting review silently
+    # vanished from its lane and the fairness reservation was never taken
+    # (SHA-5735, measured: a review sat 45+ min while a reclaimed card took the
+    # slot). Only EXPIRED claims are released here: a fresh claim is a
+    # dispatcher mid-spawn and clearing it would double-spawn.
+    orphaned = conn.execute(
+        "SELECT id, status FROM tasks "
+        "WHERE status IN ('ready', 'review') AND claim_lock IS NOT NULL "
+        "  AND claim_expires IS NOT NULL AND claim_expires < ?", (now,),
+    ).fetchall()
+    for row in orphaned:
+        with write_txn(conn):
+            cur = conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL, worker_started_at = NULL "
+                "WHERE id = ? AND status IN ('ready', 'review') "
+                "AND claim_lock IS NOT NULL AND claim_expires IS NOT NULL "
+                "AND claim_expires < ?", (row["id"], now),
+            )
+            if cur.rowcount != 1:
+                continue
+            # No ``requeued_at`` restamp: the row has been waiting all along,
+            # and keeping its original stamp is what puts it FIRST in line.
+            _append_event(
+                conn, row["id"], "claim_released_stale",
+                {"league": "ready/review", "status": row["status"], "now": now},
+            )
+            reclaimed += 1
     return reclaimed
 
 
@@ -2457,6 +2514,7 @@ def reclaim_task(
         )
         if cur.rowcount != 1:
             return False
+        _stamp_requeued(conn, task_id)
         _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
@@ -3319,6 +3377,9 @@ def request_review(
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
+            # The review clock starts now: dispatch orders review rows by how
+            # long they have waited and `stats` reports the oldest one.
+            _stamp_requeued(conn, task_id, now)
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(
                     conn, task_id, metadata, now, uploaded_by="kanban_request_review",
@@ -3416,6 +3477,7 @@ def request_changes(
         )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"
+        _stamp_requeued(conn, task_id)
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
         )
@@ -3546,6 +3608,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        # A deliberate unblock re-enters the queue at the BACK of its priority
+        # band; it must not front-run cards that were already waiting.
+        _stamp_requeued(conn, task_id, now)
         _append_event(
             conn, task_id, "unblocked",
             (
@@ -3584,6 +3649,9 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        # Re-entering the queue: queue behind same-priority cards already
+        # waiting instead of front-running them (SHA-5735).
+        _stamp_requeued(conn, task_id, now)
         payload: dict[str, Any] = {"status": new_status}
         if implementer:
             payload["implementer"] = implementer
@@ -3898,10 +3966,36 @@ def board_stats(conn: sqlite3.Connection) -> dict:
         if oldest_row and oldest_row["ts"] is not None else None
     )
 
+    # Starvation visibility (SHA-5735): a review that waits is work already
+    # paid for. Report the oldest review that is genuinely WAITING for a
+    # dispatcher slot, measured from when it entered the review lane
+    # (``requeued_at``) so a card's age on the board doesn't masquerade as
+    # review latency.
+    #
+    # A review whose worker holds a LIVE claim is in flight, not waiting:
+    # counting it would report the wrong card and inflate the wait, and it
+    # could mask a younger unclaimed review that is actually starving (the
+    # pre-fix line reported the oldest `review` row regardless of claims).
+    # An EXPIRED claim still counts as waiting — ``release_stale_claims``
+    # frees it on the next tick, so it is queued as of now.
+    oldest_review = conn.execute(
+        "SELECT id, COALESCE(requeued_at, created_at) AS ts FROM tasks "
+        "WHERE status = 'review' "
+        "  AND (claim_lock IS NULL OR (claim_expires IS NOT NULL AND claim_expires < ?)) "
+        "ORDER BY ts ASC, id ASC LIMIT 1",
+        (now,),
+    ).fetchone()
+    oldest_review_wait = (
+        (now - int(oldest_review["ts"]))
+        if oldest_review and oldest_review["ts"] is not None else None
+    )
+
     return {
         "by_status": by_status,
         "by_assignee": by_assignee,
         "oldest_ready_age_seconds": oldest_ready_age,
+        "oldest_review_wait_seconds": oldest_review_wait,
+        "oldest_review_task_id": oldest_review["id"] if oldest_review else None,
         "now": now,
     }
 

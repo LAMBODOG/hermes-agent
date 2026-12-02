@@ -1,0 +1,63 @@
+== 0. pristine origin/main worktree ==
+   1b48617f44 (origin/main)
+
+== 1. candidate.patch applies to origin/main ==
+   apply --check: OK
+
+== 2. GREEN: patched branch ==
+...................                                                      [100%]
+19 passed in 9.00s
+
+== 3. RED: unpatched origin/main, same tests ==
+E       AssertionError: the reclaimed card re-took the slot ahead of a review that waited 45 min
+E       AssertionError: a card reclaimed a second ago outranked a card already waiting
+E       AssertionError: board_stats does not report review wait at all
+E       AssertionError: a claimed in-flight review masked the unclaimed review that is waiting
+E       AssertionError: expired claim still hides a review row
+5 failed, 1 passed in 3.93s
+
+== 4. PROOF: live-board COPY — dispatch ordering + stats ==
+step 1  copied live board -> /Users/scottscheferman/.hermes/kanban/workspaces/t_3bf42a01/deliver/proof-home/kanban/boards/bank-readiness/kanban.db
+        live board mtime (untouched by this proof): Wed Dec  2 13:12:12 2026
+        migration: requeued_at present = True
+        rows by status: {"archived": 4706, "done": 1830, "blocked": 33, "ready": 13, "triage": 7, "todo": 5, "review": 3, "scheduled": 2}
+step 2  review=t_5735a001   waited 2700s, expired claim
+        reclaimed=t_5735a002   run ended just now (cooldown stamp = now)
+step 3  `hermes kanban stats` on the copy:
+          By status:
+            triage    0
+            todo      0
+            scheduled  0
+            ready     1
+            running   0
+            blocked   33
+            review    1
+            done      1830
+          
+          By assignee:
+            adversary             done=157
+            cc                    blocked=19, done=463, ready=1
+            coa-minimax-only      done=16
+            cursor-specialist     done=2
+            default               blocked=5, done=30
+            gbot-fleet            done=3
+            grok-specialist       done=164
+            opus                  blocked=6, done=33
+            redcell               blocked=1, done=860, review=1
+            reverser              done=12
+            scooby                blocked=1, done=2
+            scout                 blocked=1, done=84
+            treg                  done=1
+          
+          Oldest ready task age: 2s
+          
+          Oldest review wait: 45m (t_5735a001)
+        board_stats(): oldest_review_wait_seconds=2702 oldest_review_task_id=t_5735a001
+step 4  dispatch_once(max_in_progress=1) spawned: ['t_5735a001']
+          t_5735a001  [SHA-5735 proof] review waited 45 min
+        reclaimed this tick: 1   skipped_unassigned: []
+        verdict: PASS (the REVIEW takes the only free slot)
+
+RESULT: PASS
+
+BUNDLE CHECK: OK (compare the RED and GREEN counts above)

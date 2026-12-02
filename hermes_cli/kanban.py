@@ -1149,6 +1149,16 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     age = stats["oldest_ready_age_seconds"]
     if age is not None:
         print(f"\nOldest ready task age: {int(age)}s")
+    # Starvation visibility (SHA-5735): which review has waited longest, in
+    # minutes, and for which card. A review lane that starves is work already
+    # paid for and not delivered — it must be visible without reading PIDs.
+    review_wait = stats.get("oldest_review_wait_seconds")
+    if review_wait is None and stats.get("oldest_review_task_id") is None:
+        print("\nOldest review wait: none waiting")
+    else:
+        task_id = stats.get("oldest_review_task_id") or "?"
+        minutes = int(review_wait or 0) // 60
+        print(f"\nOldest review wait: {minutes}m ({task_id})")
     return 0
 
 
