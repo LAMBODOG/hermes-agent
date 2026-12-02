@@ -2579,6 +2579,13 @@ def claim_review_task(
                     {"reason": "parent_reopened", "source_status": "review"},
                 )
             return None
+        # Close a leaked prior run so a re-dispatch does not leave it open forever: a
+        # ``review`` row's run is closed by NO sweep once its card leaves ``running``, so a
+        # booked boot failure (error written, row still open) otherwise survives every later
+        # claim — the incident's own terminal-less-run shape (#SHA-5738 r3, AR finding 4).
+        _reclaim_dangling_run(
+            conn, task_id, statuses=("review",), now=now, note="invariant recovery on re-review",
+        )
         run_id = _claim_and_open_run(
             conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
             expect_assignee=expect_assignee)
@@ -2710,17 +2717,20 @@ def release_stale_claims(
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
     for row in stale:
+        # The owner-recovery fence is lane-agnostic: an unresolved owner admission may still be
+        # executing this attempt, so NO reclaim path may release its claim — including the
+        # review/ready branch below, which used to run ahead of this check (#SHA-5738 r3).
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         if row["status"] != "running":
             # A ``review``/``ready`` row can hold a claim_lock with no worker at all: its run
             # ended without the terminal call, or an operator edited the row. Both lane queries
             # require ``claim_lock IS NULL``, so an expired lock parks the card FOREVER while
             # every other sweep looks only at ``running`` — t_152b1337 sat in ``review`` for 2h
-            # behind exactly one (#SHA-5738). No worker to terminate and nothing to double-run,
-            # so this branch runs before the owner-recovery hold: only the dead claim is cleared.
+            # behind exactly one (#SHA-5738). No worker is terminated and no failure is counted:
+            # only the dead claim is cleared, and only once every pid the run recorded is gone.
             if _release_expired_lane_claim(conn, row, now):
                 reclaimed += 1
-            continue
-        if owner_reclaim_blocked(conn, row["id"]):
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
@@ -2808,10 +2818,16 @@ def _release_expired_lane_claim(conn: sqlite3.Connection, row: sqlite3.Row, now:
     lane queries require ``claim_lock IS NULL`` the dispatch loop then spawns a SECOND worker beside
     the live one. So the liveness check gates the release itself, exactly as it does on the
     ``running`` lane: a live PID extends the claim, only a DEAD (or recycled) PID is released.
+
+    Liveness is asked of EVERY pid the run recorded, not just ``tasks.worker_pid``: a managed/owner
+    attempt records the interpreter that is actually executing in its ``worker_bound`` event, and
+    the dispatcher's submitter can be dead while that interpreter lives (#SHA-5738 r3, AR finding 1).
     """
+    from hermes_cli.kanban_owner_recovery import live_run_worker_pid
     pid = _opt_int(row["worker_pid"])
-    if pid is not None and _worker_alive(pid, _row_get(row, "worker_started_at")):
-        _extend_expired_lane_claim(conn, row, now, pid)
+    live_pid = live_run_worker_pid(conn, row["id"])
+    if live_pid is not None:
+        _extend_expired_lane_claim(conn, row, now, live_pid)
         return False
     with write_txn(conn):
         cur = conn.execute(

@@ -443,3 +443,158 @@ def test_a_review_row_left_by_a_boot_dead_worker_is_booked_not_silent(board, tmp
     assert boot_events[-1].payload["stderr_tail"]
     # The card itself is still handed back to the lane: booking is evidence, not a new block.
     assert final_status in ("review", "running")
+
+
+def test_a_lane_claim_is_not_released_beside_a_live_bound_interpreter(board, tmp_path, monkeypatch):
+    """AR finding 1 (HIGH): the release must judge EVERY pid the run recorded.
+
+    ``tasks.worker_pid`` is the dispatcher's spawned submitter; a managed/owner attempt records
+    the interpreter that is actually executing the turn in its ``worker_bound`` event. The
+    submitter can be dead while that interpreter lives, so a gate that reads only
+    ``tasks.worker_pid`` calls a live attempt dead and lets the lane dispatch a second worker
+    beside it. Expired ``review`` claim + dead submitter + LIVE bound interpreter ⇒ keep.
+    """
+    import os
+    import time as _time
+
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    _profile, _spawned = board
+    now = int(_time.time())
+    expired = now - 600
+    workspace = _workspace(tmp_path, "bound-live")
+    with connect_closing(board="work") as conn:
+        task_id = kb.create_task(
+            conn, title="bound live", assignee="worker", board="work",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        dispatch.dispatch_once(conn, board="work")
+        run_id = kb.list_runs(conn, task_id)[0].id
+        # The liveness probe shells out to ``ps``; give it the real Popen back (the fake one only
+        # exists to keep the SPAWN from launching anything).
+        monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+        live_pid = os.getpid()
+        live_fp = dispatch._process_fingerprint(live_pid)
+        assert live_fp and dispatch._worker_alive(live_pid, live_fp) is True  # PROBE SELF-CHECK
+        lock = f"{kb._host_prefix()}70001"
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, task_id, "worker_bound",
+                {"pid": live_pid, "started_at": live_fp, "claim_lock": lock}, run_id=run_id,
+            )
+            # The recorded state: the submitter is gone, the claim outlived its TTL, the
+            # interpreter that is really running the turn is recorded only in worker_bound.
+            conn.execute(
+                "UPDATE tasks SET status = 'review', claim_lock = ?, claim_expires = ?, "
+                "worker_pid = 99999, worker_started_at = NULL WHERE id = ?",
+                (lock, expired, task_id),
+            )
+        released = kb.release_stale_claims(conn)
+        row = conn.execute(
+            "SELECT status, claim_lock, worker_pid FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        events = kb.list_events(conn, task_id)
+
+    assert released == 0
+    assert row["claim_lock"] == lock
+    assert [e for e in events if e.kind == "stale_lane_claim_released"] == []
+    extended = [e for e in events if e.kind == "claim_extended"]
+    assert extended and extended[-1].payload["reason"] == "pid_alive"
+    assert extended[-1].payload["worker_pid"] == live_pid
+
+
+def test_a_lane_claim_is_held_while_the_owner_recovery_fence_holds(board, tmp_path):
+    """AR finding 1 (HIGH): the review/ready branch must honour ``owner_reclaim_blocked``.
+
+    The running lane already refused to reclaim while an unresolved owner admission may still
+    be executing the attempt; the lane branch skipped that check entirely, so the same fence
+    state released a ``review`` claim and made the card dispatchable beside a live attempt.
+    """
+    import time
+
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
+
+    _profile, _spawned = board
+    now = int(time.time())
+    expired = now - 600
+    workspace = _workspace(tmp_path, "fenced")
+    with connect_closing(board="work") as conn:
+        task_id = kb.create_task(
+            conn, title="fenced", assignee="worker", board="work",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        dispatch.dispatch_once(conn, board="work")
+        run_id = kb.list_runs(conn, task_id)[0].id
+        lock = f"{kb._host_prefix()}70002"
+        with kb.write_txn(conn):
+            # An owner ledger that cannot be read: the pause holds (evidence is never proof
+            # that the attempt ended), and its own pids are dead with an expired claim.
+            kb._append_event(
+                conn, task_id, "owner_admitted",
+                {"db": str(tmp_path / "absent.db"), "session_id": 1, "request_id": 1},
+                run_id=run_id,
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'review', claim_lock = ?, claim_expires = ?, "
+                "worker_pid = 99999, worker_started_at = NULL WHERE id = ?",
+                (lock, expired, task_id),
+            )
+        assert owner_reclaim_blocked(conn, task_id) is True  # PROBE SELF-CHECK
+        released = kb.release_stale_claims(conn)
+        row = conn.execute(
+            "SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        events = kb.list_events(conn, task_id)
+
+    assert released == 0
+    assert row["claim_lock"] == lock
+    assert [e for e in events if e.kind == "stale_lane_claim_released"] == []
+
+
+def test_a_leaked_open_run_is_closed_when_the_review_lane_claims_the_card(board, tmp_path):
+    """AR finding 4 (LOW): a booked boot failure must not leave the run terminal-less forever.
+
+    ``book_boot_failures`` writes the stderr into ``task_runs.error`` and leaves the row open by
+    design, but a ``review`` row's run is closed by NO sweep once the card leaves ``running``:
+    the next claim opened a second run and the first stayed open forever (``OPEN runs: 2``).
+    ``claim_review_task`` must close it the way ``claim_task`` already does.
+    """
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    _profile, _spawned = board
+    workspace = _workspace(tmp_path, "leaked-run")
+    with connect_closing(board="work") as conn:
+        task_id = kb.create_task(
+            conn, title="leaked run", assignee="worker", board="work",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        dispatch.dispatch_once(conn, board="work")
+        first = kb.list_runs(conn, task_id)[0]
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET error = 'boot failure: worker pid 99999 died 0s after start' "
+                "WHERE id = ?", (first.id,),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'review', claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL, worker_started_at = NULL WHERE id = ?", (task_id,),
+            )
+        assert kb.claim_review_task(conn, task_id) is not None
+        closed = conn.execute(
+            "SELECT ended_at, outcome, error FROM task_runs WHERE id = ?", (first.id,)
+        ).fetchone()
+        runs = kb.list_runs(conn, task_id)
+        current = conn.execute(
+            "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()[0]
+
+    assert closed["ended_at"] is not None
+    assert closed["outcome"] == "reclaimed"
+    # The evidence survives the close: this is why the row was kept open in the first place.
+    assert closed["error"].startswith("boot failure:")
+    assert current != first.id
+    assert [r for r in runs if r.ended_at is None] and len([r for r in runs if r.ended_at is None]) == 1

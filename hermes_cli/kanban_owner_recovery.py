@@ -131,6 +131,27 @@ def _run_worker_pids(conn, task_row, task_id):
     return [(int(pid), fingerprint) for pid, fingerprint in recorded if pid]
 
 
+def live_run_worker_pid(conn, task_id):
+    """The pid of an interpreter still executing the task's current run, or ``None``.
+
+    ``tasks.worker_pid`` is the pid the DISPATCHER spawned (the submitter). An owner/managed
+    attempt records the interpreter that is actually running the turn in its ``worker_bound``
+    event (``gateway/session_kanban.py``), and either can outlive the other: a submitter that
+    died while its interpreter lives reads as a dead worker from ``tasks`` alone. A lane claim
+    release must ask about EVERY pid the run recorded before it calls the attempt dead — so
+    this returns the first one still alive (and not recycled), else ``None``.
+    """
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    row = conn.execute(
+        "SELECT worker_pid, worker_started_at FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    for pid, fingerprint in _run_worker_pids(conn, row, task_id):
+        if _worker_alive(pid, fingerprint):
+            return pid
+    return None
+
+
 def owner_attempt_provably_over(conn, task_id) -> bool:
     """True when an unresolved owner receipt cannot still be executing this attempt.
 
