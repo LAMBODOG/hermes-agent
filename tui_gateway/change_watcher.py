@@ -246,6 +246,50 @@ def _session_db_content_sig(db_path: Path):
         db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
 
 
+# (mtime, size) of a store and its WAL, per path. The digest above re-reads the sessions table on every
+# pass whose mtime is inside the racy window, and on a gateway that serves several profiles some store is
+# always inside it -- that made sessions.changed a full table read per store per 0.5 s tick (0.45 s of
+# work per 0.5 s tick with 26 stores: the resident ~1-core idle burn, SHA-5750). A commit appends WAL
+# frames, so the size moves even when the coarse mtime does not; an unmoved key answers from the digest
+# cache instead of the table.
+_UNSETTLED_KEY = object()
+_sessions_store_key_cache: dict[str, object] = {}
+
+
+def _store_change_key(db_path: Path):
+    """(mtime_ns, size) of ``db_path`` and its WAL -- two stats, against a full sessions-table read."""
+    key = []
+    for candidate in (db_path, db_path.with_name(f"{db_path.name}-wal")):
+        try:
+            stat = candidate.stat()
+        except OSError:
+            key.append(None)
+        else:
+            key.append((stat.st_mtime_ns, stat.st_size))
+    return tuple(key)
+
+
+def _session_db_content_sig_gated(db_path: Path):
+    """``_session_db_content_sig`` behind the store-change key, so an unwritten store costs two stats.
+
+    ``_session_db_content_sig`` itself is unchanged (its racy-mtime rule still governs a read); this only
+    decides *whether* to call it. The post-read re-key keeps that rule's promise: if a commit landed while
+    the rows were being read, the answer may predate it, so the entry is left unsettled and the next pass
+    re-reads -- the same "never cache a racily clean answer" intent, but triggered by a real write instead
+    of by every pass for ``utils.RACY_MTIME_WINDOW_NS`` after one.
+    """
+    cache_key = str(db_path)
+    key = _store_change_key(db_path)
+    if _sessions_store_key_cache.get(cache_key) == key:
+        cached = _sessions_db_sig_cache.get(cache_key)
+        if cached is not None:
+            return cached[1]
+    signature = _session_db_content_sig(db_path)
+    after = _store_change_key(db_path)
+    _sessions_store_key_cache[cache_key] = after if after == key else _UNSETTLED_KEY
+    return signature
+
+
 # Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and
 # SQLite commits in place, so a commit landing in the tick of a read leaves the DB/WAL mtime unchanged.
 # A digest read while the mtime is that fresh must not become a cache hit ("racily clean", as in git's
@@ -272,11 +316,13 @@ def _sessions_sig():
     Messaging-gateway turns and cron runs are written by other processes that
     never touch this gateway's transports, so their session rows are the shared
     change signal. Hashing only those rows avoids false Desktop refreshes from
-    unrelated state.db writes such as gateway heartbeats.
+    unrelated state.db writes such as gateway heartbeats. The digest is gated on
+    the store's (mtime, size) so an unwritten store costs two stats, not a table
+    read, on every 0.5 s pass (SHA-5750).
     """
     from persistence_assembly import profile_scope, store_location
     locations = (store_location(profile_scope(home=root)) for root in _watched_homes())
-    return tuple(None if location is None else _session_db_content_sig(location) for location in locations)
+    return tuple(None if location is None else _session_db_content_sig_gated(location) for location in locations)
 
 
 def _projects_sig():
