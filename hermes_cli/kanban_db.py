@@ -931,7 +931,15 @@ CREATE TABLE IF NOT EXISTS task_runs (
     --          gave_up | reclaimed | (null while still running)
     summary             TEXT,
     metadata            TEXT,
-    error               TEXT
+    error               TEXT,
+    -- SHA-5761: stamped by _claim_and_open_run in the claim transaction, so review
+    -- independence is a machine-written fact instead of something a run can read out of
+    -- its own card's status or handoff order. run_role: reviewer only for a claim out of
+    -- the review column, builder for every other lane; engine_family: family resolved at
+    -- claim time from the card's pin / the profile's default. NULL on both = no machine
+    -- fact (legacy row, synthetic run) and readers must treat it as NOT a reviewer.
+    run_role            TEXT,
+    engine_family       TEXT
 );
 
 -- Files attached to a task (PDFs, images, source documents). The blob
@@ -2080,6 +2088,62 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     return [(row["id"], row["status"]) for row in rows]
 
 
+RUN_ROLE_BUILDER = "builder"
+RUN_ROLE_REVIEWER = "reviewer"
+
+_CLAIM_GATE_UNSET = object()
+_CLAIM_GATE: Any = _CLAIM_GATE_UNSET
+
+
+def _claim_gate_module() -> Any:
+    """Host-local review-independence gate, loaded best-effort (SHA-5761).
+
+    The gate (``~/.hermes/scripts/review_independence.py``, or ``$RI_GATE_PATH``) owns the
+    ONE engine-family map; this module asks it for the family a claim will run instead of
+    forking that map. Absent, unimportable or raising -> ``None``, and the claim records
+    no family (NULL = not provable at claim time, never a guess). A stock tree, or any
+    host without the gate, claims exactly as it did before.
+    """
+    global _CLAIM_GATE
+    if _CLAIM_GATE is not _CLAIM_GATE_UNSET:
+        return _CLAIM_GATE
+    _CLAIM_GATE = None
+    try:
+        import importlib.util
+
+        path = os.environ.get("RI_GATE_PATH") or os.path.expanduser(
+            "~/.hermes/scripts/review_independence.py"
+        )
+        if os.path.exists(path):
+            spec = importlib.util.spec_from_file_location(
+                "hermes_review_independence_claim", path
+            )
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                _CLAIM_GATE = module
+    except Exception:  # a broken gate must never break a claim
+        _log.debug("review-independence gate unavailable at claim time", exc_info=True)
+    return _CLAIM_GATE
+
+
+def _claim_engine_family(
+    profile: Optional[str], model: Optional[str], provider: Optional[str]
+) -> Optional[str]:
+    """Family of the engine this claim will run, from the host gate; None when unproven."""
+    gate = _claim_gate_module()
+    resolver = getattr(gate, "claim_engine_family", None) if gate is not None else None
+    if resolver is None:
+        return None
+    try:
+        family = resolver(profile or "", model or "", provider or "")
+    except Exception:  # never break a claim over a family lookup
+        return None
+    if not family:
+        return None
+    return str(family).strip().lower() or None
+
+
 def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
     *, event_extra: Optional[dict] = None, expect_assignee: Optional[str] = None,
@@ -2102,20 +2166,34 @@ def _claim_and_open_run(
     if cur.rowcount != 1:
         return None
     trow = conn.execute(
-        "SELECT assignee, max_runtime_seconds, current_step_key "
+        "SELECT assignee, max_runtime_seconds, current_step_key, "
+        "model_override, provider_override "
         "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
+    # SHA-5761: the run's role is written HERE, in the claim transaction, from the claim's
+    # own source status -- `reviewer` only for a claim out of the review column, `builder`
+    # for every other lane. No worker tool can write task_runs, so a run cannot make
+    # itself a reviewer, and review independence stops being inferable from card state
+    # (t_5b6fe308: the builder's own rework run out of `ready` read as a reviewer run
+    # because its run id was newer than the last `review_requested`).
+    run_role = RUN_ROLE_REVIEWER if source_status == "review" else RUN_ROLE_BUILDER
+    engine_family = _claim_engine_family(
+        trow["assignee"] if trow else None,
+        trow["model_override"] if trow else None,
+        trow["provider_override"] if trow else None,
+    )
     run_cur = conn.execute(
         """
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            started_at, run_role, engine_family
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
             lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            run_role, engine_family,
         ),
     )
     run_id = run_cur.lastrowid

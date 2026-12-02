@@ -928,6 +928,11 @@ _TASK_RUN_COLUMNS = (
     # Spawn-time start fingerprint of the run's worker_pid (PID-reuse guard for the
     # terminal-worker reaper; NULL = legacy row, never signalled).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # SHA-5761: the run's claim-time role (builder|reviewer) and the family its engine was
+    # resolved to at claim time. NULL = no machine fact (legacy row, synthetic run); a
+    # reader must fail closed to "not a reviewer" rather than infer a role.
+    ("run_role", "run_role TEXT"),
+    ("engine_family", "engine_family TEXT"),
 )
 
 
@@ -1111,7 +1116,7 @@ _REBUILD_SPECS = {
         " worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
         " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
-        " error TEXT)",
+        " error TEXT, run_role TEXT, engine_family TEXT)",
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
