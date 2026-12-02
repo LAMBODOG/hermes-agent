@@ -1,0 +1,636 @@
+diff --git a/hermes_cli/kanban.py b/hermes_cli/kanban.py
+index 69a40b1850..e75c8837c5 100644
+--- a/hermes_cli/kanban.py
++++ b/hermes_cli/kanban.py
+@@ -1149,6 +1149,16 @@ def _cmd_stats(args: argparse.Namespace) -> int:
+     age = stats["oldest_ready_age_seconds"]
+     if age is not None:
+         print(f"\nOldest ready task age: {int(age)}s")
++    # Starvation visibility (SHA-5735): which review has waited longest, in
++    # minutes, and for which card. A review lane that starves is work already
++    # paid for and not delivered — it must be visible without reading PIDs.
++    review_wait = stats.get("oldest_review_wait_seconds")
++    if review_wait is None and stats.get("oldest_review_task_id") is None:
++        print("\nOldest review wait: none waiting")
++    else:
++        task_id = stats.get("oldest_review_task_id") or "?"
++        minutes = int(review_wait or 0) // 60
++        print(f"\nOldest review wait: {minutes}m ({task_id})")
+     return 0
+ 
+ 
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index d553d6c775..3ac3bfd08d 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -795,6 +795,12 @@ CREATE TABLE IF NOT EXISTS tasks (
+     project_id           TEXT,
+     claim_lock           TEXT,
+     claim_expires        INTEGER,
++    -- Epoch seconds when this row last (re-)entered a dispatchable lane
++    -- (ready/review). Dispatch breaks priority ties by oldest wait first, so a
++    -- card that was just reclaimed queues BEHIND cards already waiting at the
++    -- same priority instead of instantly re-taking the slot it leaked
++    -- (SHA-5735). NULL on legacy rows: dispatch falls back to ``created_at``.
++    requeued_at          INTEGER,
+     tenant               TEXT,
+     result               TEXT,
+     idempotency_key      TEXT,
+@@ -1221,17 +1227,17 @@ def create_task(
+                     """
+                     INSERT INTO tasks (
+                         id, title, body, assignee, status, priority,
+-                        created_by, created_at, workspace_kind, workspace_path,
++                        created_by, created_at, requeued_at, workspace_kind, workspace_path,
+                         branch_name, project_id, tenant, idempotency_key,
+                         max_runtime_seconds,
+                         skills, max_retries, model_override, provider_override,
+                         reasoning_effort,
+                         goal_mode, goal_max_turns, session_id, completion_contract
+-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     """,
+                     (
+                         task_id, title.strip(), body, assignee, task_status, priority,
+-                        created_by, now, workspace_kind, workspace_path,
++                        created_by, now, now, workspace_kind, workspace_path,
+                         branch_name, project_id, tenant, idempotency_key,
+                         _opt_int(max_runtime_seconds),
+                         json.dumps(skills_list) if skills_list is not None else None,
+@@ -2046,6 +2052,9 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None)
+                         "UPDATE tasks SET status = ? WHERE id = ? AND status = 'todo'",
+                         (resume_status, task_id),
+                     )
++                # Promoted into the lane: it starts its wait clock now, so it
++                # cannot front-run cards already waiting at the same priority.
++                _stamp_requeued(conn, task_id)
+                 _append_event(
+                     conn, task_id, "promoted",
+                     {"status": resume_status} if resume_status != "ready" else None,
+@@ -2273,6 +2282,20 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
+     return run_id
+ 
+ 
++def _stamp_requeued(conn: sqlite3.Connection, task_id: str, now: Optional[int] = None) -> None:
++    """Record that ``task_id`` (re-)entered a dispatchable lane just now.
++
++    Dispatch breaks same-priority ties by oldest wait first, so stamping here
++    is what stops a card the dispatcher just reclaimed from re-taking the slot
++    it leaked ahead of cards that were already waiting (SHA-5735). Caller holds
++    the write txn.
++    """
++    conn.execute(
++        "UPDATE tasks SET requeued_at = ? WHERE id = ?",
++        (int(now if now is not None else time.time()), task_id),
++    )
++
++
+ def release_stale_claims(
+     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
+ ) -> int:
+@@ -2354,6 +2377,7 @@ def release_stale_claims(
+             )
+             if cur.rowcount != 1:
+                 continue
++            _stamp_requeued(conn, row["id"], now)
+             run_id = _record_reclaim(
+                 conn, row["id"], termination,
+                 error=error,
+@@ -2385,6 +2409,39 @@ def release_stale_claims(
+                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
+                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
+             )
++
++    # A row that is not ``running`` cannot own a claim, yet this sweep only
++    # looked at ``running`` rows: an expired claim left behind on a ``ready``
++    # or ``review`` row (worker died before the status flip, operator flipped
++    # the status by hand, ledger replay) made the row INVISIBLE to dispatch —
++    # ``_lane_rows`` skips every claimed row — so a waiting review silently
++    # vanished from its lane and the fairness reservation was never taken
++    # (SHA-5735, measured: a review sat 45+ min while a reclaimed card took the
++    # slot). Only EXPIRED claims are released here: a fresh claim is a
++    # dispatcher mid-spawn and clearing it would double-spawn.
++    orphaned = conn.execute(
++        "SELECT id, status FROM tasks "
++        "WHERE status IN ('ready', 'review') AND claim_lock IS NOT NULL "
++        "  AND claim_expires IS NOT NULL AND claim_expires < ?", (now,),
++    ).fetchall()
++    for row in orphaned:
++        with write_txn(conn):
++            cur = conn.execute(
++                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL, "
++                "worker_pid = NULL, worker_started_at = NULL "
++                "WHERE id = ? AND status IN ('ready', 'review') "
++                "AND claim_lock IS NOT NULL AND claim_expires IS NOT NULL "
++                "AND claim_expires < ?", (row["id"], now),
++            )
++            if cur.rowcount != 1:
++                continue
++            # No ``requeued_at`` restamp: the row has been waiting all along,
++            # and keeping its original stamp is what puts it FIRST in line.
++            _append_event(
++                conn, row["id"], "claim_released_stale",
++                {"league": "ready/review", "status": row["status"], "now": now},
++            )
++            reclaimed += 1
+     return reclaimed
+ 
+ 
+@@ -2457,6 +2514,7 @@ def reclaim_task(
+         )
+         if cur.rowcount != 1:
+             return False
++        _stamp_requeued(conn, task_id)
+         _record_reclaim(
+             conn, task_id, termination,
+             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
+@@ -3319,6 +3377,9 @@ def request_review(
+                 return _ret(
+                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
+                 )
++            # The review clock starts now: dispatch orders review rows by how
++            # long they have waited and `stats` reports the oldest one.
++            _stamp_requeued(conn, task_id, now)
+             if isinstance(metadata, dict):
+                 staged_copies = _stage_completion_artifacts(
+                     conn, task_id, metadata, now, uploaded_by="kanban_request_review",
+@@ -3416,6 +3477,7 @@ def request_changes(
+         )
+         if cur.rowcount != 1:
+             return False, "task changed during review handoff"
++        _stamp_requeued(conn, task_id)
+         run_id = _end_run(
+             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
+         )
+@@ -3546,6 +3608,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+         )
+         if cur.rowcount != 1:
+             return False
++        # A deliberate unblock re-enters the queue at the BACK of its priority
++        # band; it must not front-run cards that were already waiting.
++        _stamp_requeued(conn, task_id, now)
+         _append_event(
+             conn, task_id, "unblocked",
+             (
+@@ -3584,6 +3649,9 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
+         )
+         if cur.rowcount != 1:
+             return False
++        # Re-entering the queue: queue behind same-priority cards already
++        # waiting instead of front-running them (SHA-5735).
++        _stamp_requeued(conn, task_id, now)
+         payload: dict[str, Any] = {"status": new_status}
+         if implementer:
+             payload["implementer"] = implementer
+@@ -3898,10 +3966,36 @@ def board_stats(conn: sqlite3.Connection) -> dict:
+         if oldest_row and oldest_row["ts"] is not None else None
+     )
+ 
++    # Starvation visibility (SHA-5735): a review that waits is work already
++    # paid for. Report the oldest review that is genuinely WAITING for a
++    # dispatcher slot, measured from when it entered the review lane
++    # (``requeued_at``) so a card's age on the board doesn't masquerade as
++    # review latency.
++    #
++    # A review whose worker holds a LIVE claim is in flight, not waiting:
++    # counting it would report the wrong card and inflate the wait, and it
++    # could mask a younger unclaimed review that is actually starving (the
++    # pre-fix line reported the oldest `review` row regardless of claims).
++    # An EXPIRED claim still counts as waiting — ``release_stale_claims``
++    # frees it on the next tick, so it is queued as of now.
++    oldest_review = conn.execute(
++        "SELECT id, COALESCE(requeued_at, created_at) AS ts FROM tasks "
++        "WHERE status = 'review' "
++        "  AND (claim_lock IS NULL OR (claim_expires IS NOT NULL AND claim_expires < ?)) "
++        "ORDER BY ts ASC, id ASC LIMIT 1",
++        (now,),
++    ).fetchone()
++    oldest_review_wait = (
++        (now - int(oldest_review["ts"]))
++        if oldest_review and oldest_review["ts"] is not None else None
++    )
++
+     return {
+         "by_status": by_status,
+         "by_assignee": by_assignee,
+         "oldest_ready_age_seconds": oldest_ready_age,
++        "oldest_review_wait_seconds": oldest_review_wait,
++        "oldest_review_task_id": oldest_review["id"] if oldest_review else None,
+         "now": now,
+     }
+ 
+diff --git a/hermes_cli/kanban_db_connect.py b/hermes_cli/kanban_db_connect.py
+index f973840987..6613fd8af5 100644
+--- a/hermes_cli/kanban_db_connect.py
++++ b/hermes_cli/kanban_db_connect.py
+@@ -910,6 +910,11 @@ _LATER_TASK_COLUMNS = (
+     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
+     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
+     ("worker_started_at", "worker_started_at INTEGER"),
++    # Epoch seconds when the row last re-entered a dispatchable lane. Dispatch
++    # orders same-priority rows by oldest wait, so a reclaimed card queues
++    # behind cards already waiting instead of re-taking its slot (SHA-5735).
++    # NULL = legacy row; dispatch falls back to ``created_at``.
++    ("requeued_at", "requeued_at INTEGER"),
+ )
+ 
+ _NOTIFY_SUB_COLUMNS = (
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index 7abc24be7d..a31494d566 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -2095,11 +2095,18 @@ def _tick_spawn_budget(
+ 
+ 
+ def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
+-    """Unclaimed rows of one lane in dispatch order."""
++    """Unclaimed rows of one lane in dispatch order.
++
++    ``priority`` still dominates, but ties break by OLDEST WAIT first
++    (``requeued_at``, re-stamped every time a row re-enters the lane), not by
++    ``created_at``. Ordering by creation time handed the slot back to whichever
++    card had leaked it (the oldest row), which is exactly how a card reclaimed
++    seconds ago outranked a review that had waited 45+ minutes (SHA-5735).
++    """
+     return conn.execute(
+         "SELECT id, assignee FROM tasks "
+         f"WHERE status = '{status}' AND claim_lock IS NULL "
+-        "ORDER BY priority DESC, created_at ASC"
++        "ORDER BY priority DESC, COALESCE(requeued_at, created_at) ASC, id ASC"
+     ).fetchall()
+ 
+ 
+@@ -2208,16 +2215,22 @@ def _dispatch_once_locked(
+             "GROUP BY assignee"
+         ):
+             per_profile_running[prow["assignee"]] = int(prow["n"])
+-    # Review-lane reservation: the ready loop runs first and would otherwise
+-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
+-    # backlog. When spawnable review work exists and there is any budget, hold
+-    # one slot back.
+-    ready_budget = spawn_budget
+-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
++    # Cross-lane fairness (SHA-5735): the ready loop ran first and consumed the
++    # ENTIRE shared budget on static priority alone, so a card the dispatcher
++    # had just reclaimed beat a review that had waited 45+ min for the same
++    # slot. When spawnable review work exists, the review lane is served FIRST
++    # for one reserved slot, then ready, then whatever budget is left goes back
++    # to reviews. The reservation grants no extra capacity — both lanes draw
++    # from ``spawn_budget`` and MAX_PER_HOST / engine caps gate it unchanged.
++    review_first: Optional[int] = 0
++    if _any_spawnable_review(
+         conn, review_rows,
+         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+     ):
+-        ready_budget = max(spawn_budget - 1, 0)
++        if spawn_budget is None:
++            review_first = None  # uncapped tick: review work is served first
++        elif spawn_budget > 0:
++            review_first = 1 if ready_rows else spawn_budget
+     lane_kwargs: dict[str, Any] = dict(
+         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
+         failure_limit=failure_limit, spawn_fn=spawn_fn,
+@@ -2225,8 +2238,33 @@ def _dispatch_once_locked(
+     )
+     default_assignee = _resolve_default_assignee(default_assignee)
+     spawned = 0
++    review_visited: set[str] = set()
++
++    def _serve_reviews(limit: Optional[int]) -> None:
++        nonlocal spawned
++        served = 0
++        for review_row in review_rows:
++            if limit is not None and served >= limit:
++                break
++            if spawn_budget is not None and spawned >= spawn_budget:
++                break
++            if review_row["id"] in review_visited:
++                continue
++            review_visited.add(review_row["id"])
++            if not review_row["assignee"]:
++                result.skipped_unassigned.append(review_row["id"])
++                continue
++            if _dispatch_lane_task(
++                conn, review_row, review_row["assignee"], result,
++                lane="review", **lane_kwargs,
++            ):
++                spawned += 1
++                served += 1
++
++    _serve_reviews(review_first)
++
+     for row in ready_rows:
+-        if ready_budget is not None and spawned >= ready_budget:
++        if spawn_budget is not None and spawned >= spawn_budget:
+             break
+         row_assignee = row["assignee"]
+         if not row_assignee:
+@@ -2237,17 +2275,9 @@ def _dispatch_once_locked(
+             spawned += 1
+ 
+     # A review agent (sdlc-review) approves (→ done) or requests changes
+-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
+-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
+-    # ready lane, it grants no extra capacity here.
+-    for row in review_rows:
+-        if spawn_budget is not None and spawned >= spawn_budget:
+-            break
+-        if not row["assignee"]:
+-            result.skipped_unassigned.append(row["id"])
+-            continue
+-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+-            spawned += 1
++    # (→ ready/todo). Review spawns share max_spawn with ready tasks: this
++    # sweeps up budget the ready lane could not use.
++    _serve_reviews(None)
+     return result
+ 
+ 
+diff --git a/hermes_cli/kanban_parser.py b/hermes_cli/kanban_parser.py
+index 8a65d41346..90c6985563 100644
+--- a/hermes_cli/kanban_parser.py
++++ b/hermes_cli/kanban_parser.py
+@@ -385,7 +385,7 @@ _SPECS = [
+              help="Comma-separated event kinds to include (e.g. 'completed,blocked,gave_up,crashed,timed_out')"),
+         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
+     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
+-    _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
++    _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age + oldest review wait"),
+     _cmd("notify-subscribe", [
+         _TASK_ID,
+         *_NOTIFY_TARGET,
+diff --git a/tests/hermes_cli/test_kanban_dispatch_review_fairness.py b/tests/hermes_cli/test_kanban_dispatch_review_fairness.py
+new file mode 100644
+index 0000000000..022ca8df00
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_dispatch_review_fairness.py
+@@ -0,0 +1,269 @@
++"""Dispatch ordering fairness: a waiting review must not starve (SHA-5735).
++
++Measured 2026-12-01 on the ``bank-readiness`` board: ``t_cd67233b`` sat
++``running`` for 110 min with a dead worker pid, was reclaimed (freeing the host
++slot), and the dispatcher immediately re-spawned **that same card** while
++``t_152b1337`` — a review card that had waited 45+ min for the slot — stayed
++unserved. Three separate mechanisms produced that:
++
++1. A review row carrying an *expired* claim was invisible to dispatch: the
++   stale-claim sweep only looks at ``running`` rows, and ``_lane_rows`` skips
++   every row whose ``claim_lock`` is set. The review silently vanished from the
++   lane and its fairness reservation was never taken.
++2. ``_lane_rows`` ordered ties by ``created_at`` ASC, so the card that had just
++   leaked the slot (oldest row) was first in line to take it back.
++3. Nothing surfaced the wait: ``stats`` only reported the oldest *ready* age.
++
++These tests pin the ordering fix. ``MAX_PER_HOST`` / engine caps are
++deliberately untouched — ordering applies inside the budget, never beyond it.
++"""
++
++from __future__ import annotations
++
++import sqlite3
++import time
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli import kanban_db_connect as kbc
++
++
++@pytest.fixture
++def kanban_home(tmp_path, monkeypatch):
++    """Isolated HERMES_HOME with an empty kanban DB."""
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++def _review_dispatch_on(monkeypatch):
++    import hermes_cli.config as cfgmod
++    monkeypatch.setattr(
++        cfgmod, "load_config",
++        lambda *a, **k: {"kanban": {"review_dispatch": True}},
++    )
++
++
++def _fake_spawn_factory(spawns: list):
++    def fake_spawn(task, workspace, board=None):
++        spawns.append(task.id)
++        return 42
++    return fake_spawn
++
++
++def _set_status(conn: sqlite3.Connection, task_id: str, status: str) -> None:
++    conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
++
++
++def _spawned_ids(res) -> list[str]:
++    return [task_id for task_id, *_ in res.spawned]
++
++
++def _set_queue_entry_clock(conn: sqlite3.Connection, task_id: str, ts: int) -> None:
++    """Backdate when ``task_id`` entered its lane.
++
++    Pre-fix schemas have no ``requeued_at``: dispatch and stats fall back to
++    ``created_at`` there, so the test writes whichever column exists.
++    """
++    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
++    column = "requeued_at" if "requeued_at" in cols else "created_at"
++    conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (ts, task_id))
++
++
++# ---------------------------------------------------------------------------
++# 1. The measured sequence: dead run reclaimed -> review already waiting
++# ---------------------------------------------------------------------------
++
++
++def test_waiting_review_beats_a_just_reclaimed_card(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    """Today's bug, in order: reclaim frees the slot, the reclaiming card must
++    NOT take it back ahead of a review that has been waiting."""
++    _review_dispatch_on(monkeypatch)
++    now = int(time.time())
++    spawns: list = []
++    with kbc.connect() as conn:
++        # Review card that has been waiting 45 min for a slot. Its dispatch
++        # claimed the row, the worker died, and the claim expired without any
++        # sweep clearing it (the stale-claim sweep only inspects `running`).
++        review_id = kb.create_task(conn, title="review-waiting", assignee="reviewer")
++        _set_status(conn, review_id, "review")
++        conn.execute(
++            "UPDATE tasks SET created_at = ?, claim_lock = 'scooby.local:1', "
++            "claim_expires = ?, worker_pid = 0 WHERE id = ?",
++            (now - 2700, now - 600, review_id),
++        )
++        # A card sitting `running` on a dead worker, then reclaimed.
++        reclaimed_id = kb.create_task(conn, title="just-reclaimed", assignee="alice")
++        assert kb.claim_task(conn, reclaimed_id) is not None
++        assert kb.reclaim_task(conn, reclaimed_id) is True
++
++        res = kbd.dispatch_once(
++            conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1,
++        )
++
++    assert _spawned_ids(res) == [review_id], (
++        "the reclaimed card re-took the slot ahead of a review that waited 45 min"
++    )
++
++
++# ---------------------------------------------------------------------------
++# 2. A reclaimed card cannot outrank a card already waiting at its priority
++# ---------------------------------------------------------------------------
++
++
++def test_reclaimed_card_waits_behind_an_older_same_priority_card(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    """Same priority, one slot: the card that has been waiting longest wins.
++
++    ``first`` was created first (so ``created_at`` ASC would hand it the slot
++    back the moment it is reclaimed) but it re-entered the queue seconds ago.
++    ``second`` has been waiting since it was created.
++    """
++    _review_dispatch_on(monkeypatch)
++    spawns: list = []
++    with kbc.connect() as conn:
++        first_id = kb.create_task(conn, title="runs-then-reclaimed", assignee="alice")
++        second_id = kb.create_task(conn, title="waiting-since-created", assignee="alice")
++        assert kb.claim_task(conn, first_id) is not None
++        # Guarantee the reclaim lands in a later second than both creations so
++        # the assertion cannot hinge on a same-second tie.
++        time.sleep(1.1)
++        assert kb.reclaim_task(conn, first_id) is True
++
++        res = kbd.dispatch_once(
++            conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1,
++        )
++
++    assert _spawned_ids(res) == [second_id], (
++        "a card reclaimed a second ago outranked a card already waiting"
++    )
++
++
++# ---------------------------------------------------------------------------
++# 3. Starvation is visible: stats reports the oldest review wait
++# ---------------------------------------------------------------------------
++
++
++def test_stats_report_the_oldest_waiting_review(kanban_home):
++    now = int(time.time())
++    with kbc.connect() as conn:
++        young = kb.create_task(conn, title="young-review", assignee="reviewer")
++        _set_status(conn, young, "review")
++        oldest = kb.create_task(conn, title="old-review", assignee="reviewer")
++        _set_status(conn, oldest, "review")
++        conn.execute(
++            "UPDATE tasks SET created_at = ? WHERE id = ?", (now - 600, young),
++        )
++        conn.execute(
++            "UPDATE tasks SET created_at = ? WHERE id = ?", (now - 2700, oldest),
++        )
++        _set_queue_entry_clock(conn, young, now - 600)
++        _set_queue_entry_clock(conn, oldest, now - 2700)
++        stats = kb.board_stats(conn)
++
++    wait = stats.get("oldest_review_wait_seconds")
++    assert wait is not None, "board_stats does not report review wait at all"
++    assert wait >= 2600, f"oldest review wait under-reported: {wait}"
++    assert stats.get("oldest_review_task_id") == oldest
++
++
++def test_stats_report_the_oldest_WAITING_review_not_one_already_in_flight(kanban_home):
++    """A review with a live claim is being served, not waiting.
++
++    The oldest-wait line must name the unclaimed review that is actually
++    starving for a slot, not a longer-lived review whose worker is already on
++    it — otherwise a busy review hides the starvation and the wait number lies.
++    """
++    now = int(time.time())
++    with kbc.connect() as conn:
++        in_flight = kb.create_task(conn, title="review-being-served", assignee="reviewer")
++        _set_status(conn, in_flight, "review")
++        waiting = kb.create_task(conn, title="review-actually-waiting", assignee="reviewer")
++        _set_status(conn, waiting, "review")
++        conn.execute(
++            "UPDATE tasks SET claim_lock = 'scooby.local:7', claim_expires = ?, "
++            "created_at = ? WHERE id = ?",
++            (now + 600, now - 3600, in_flight),
++        )
++        conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (now - 120, waiting))
++        _set_queue_entry_clock(conn, in_flight, now - 3600)
++        _set_queue_entry_clock(conn, waiting, now - 120)
++        stats = kb.board_stats(conn)
++
++    assert stats.get("oldest_review_task_id") == waiting, (
++        "a claimed in-flight review masked the unclaimed review that is waiting"
++    )
++    assert stats.get("oldest_review_wait_seconds") is not None
++    assert stats["oldest_review_wait_seconds"] <= 200, (
++        "the wait reported an in-flight review's age, not the waiting one's"
++    )
++
++
++# ---------------------------------------------------------------------------
++# 4. The stale-claim sweep clears expired claims on ready/review rows too
++# ---------------------------------------------------------------------------
++
++
++def test_stale_claim_sweep_clears_ready_and_review_rows(kanban_home):
++    now = int(time.time())
++    with kbc.connect() as conn:
++        review_id = kb.create_task(conn, title="stuck-review", assignee="reviewer")
++        _set_status(conn, review_id, "review")
++        ready_id = kb.create_task(conn, title="stuck-ready", assignee="alice")
++        running_id = kb.create_task(conn, title="live-run", assignee="bob")
++        assert kb.claim_task(conn, running_id) is not None
++        conn.execute(
++            "UPDATE tasks SET claim_lock = 'scooby.local:9', claim_expires = ? "
++            "WHERE id = ?", (now - 120, review_id),
++        )
++        conn.execute(
++            "UPDATE tasks SET claim_lock = 'scooby.local:9', claim_expires = ? "
++            "WHERE id = ?", (now - 120, ready_id),
++        )
++
++        kb.release_stale_claims(conn)
++
++        rows = {
++            row["id"]: row
++            for row in conn.execute(
++                "SELECT id, status, claim_lock FROM tasks WHERE id IN (?, ?, ?)",
++                (review_id, ready_id, running_id),
++            )
++        }
++
++    assert rows[review_id]["claim_lock"] is None, "expired claim still hides a review row"
++    assert rows[ready_id]["claim_lock"] is None, "expired claim still hides a ready row"
++    assert rows[running_id]["claim_lock"] is not None, "a live running claim was released"
++
++
++# ---------------------------------------------------------------------------
++# 5. Ordering never becomes capacity: the host cap still gates dispatch
++# ---------------------------------------------------------------------------
++
++
++def test_ordering_never_overshoots_the_host_cap(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    """MAX_PER_HOST / max_in_progress semantics are untouched by this change."""
++    _review_dispatch_on(monkeypatch)
++    spawns: list = []
++    with kbc.connect() as conn:
++        running_id = kb.create_task(conn, title="occupies-the-only-slot", assignee="bob")
++        assert kb.claim_task(conn, running_id) is not None
++        _set_status(conn, kb.create_task(conn, title="waiting-review", assignee="reviewer"), "review")
++        kb.create_task(conn, title="waiting-ready", assignee="alice")
++
++        res = kbd.dispatch_once(
++            conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1,
++        )
++
++    assert _spawned_ids(res) == [], "ordering must not create capacity past the host cap"
