@@ -197,18 +197,22 @@ _sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 _MTIME_FALLBACK = "mtime-fallback"
 
 
-def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None):
-    """``read(db_path, mtime)``, cached behind the DB/WAL mtime so a watch pass stays stat-only until another
-    process commits. ``read`` returns ``(signature, is_fallback)``. A failed read after a good answer keeps it and
-    leaves the cached mtime stale so the next pass re-reads (answer -> fallback -> answer would broadcast twice);
-    otherwise the answer is ``fallback(mtime)``."""
+def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None, probe=None):
+    """``read(db_path, mtime)``, cached behind a change key so a watch pass stays stat-only until another
+    process commits. ``read`` returns ``(signature, is_fallback)``. The key is the DB/WAL mtime, or
+    ``probe(db_path)`` when the caller has a richer one -- ``_store_change_key``: (mtime, size) of the
+    store and its WAL, because a commit appends WAL frames and an in-place rewrite can land inside one
+    coarse mtime tick. A failed read after a good answer keeps it and leaves the cached key stale so the
+    next pass re-reads (answer -> fallback -> answer would broadcast twice); otherwise the answer is
+    ``fallback(mtime)``."""
     mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
+    key = mtime if probe is None else probe(db_path)
     cache_key = str(db_path)
     cached = cache.get(cache_key)
-    if cached is not None and cached[0] == mtime:
+    if cached is not None and cached[0] == key:
         return cached[1]
     if not db_path.exists():
-        cache[cache_key] = (mtime, None, True)
+        cache[cache_key] = (_settled_key(key), None, True)
         return None
     try:
         signature, is_fallback = read(db_path, mtime)
@@ -216,7 +220,7 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
         if cached is not None and not cached[2]:
             return cached[1]
         signature, is_fallback = fallback(mtime), True
-    cache[cache_key] = (_settled_mtime(mtime), signature, is_fallback)
+    cache[cache_key] = (_settled_key(key), signature, is_fallback)
     return signature
 
 
@@ -232,7 +236,7 @@ def _session_rows_sig(db_path: Path, mtime):
     return projection, False
 
 
-def _session_db_content_sig(db_path: Path):
+def _session_db_content_sig(db_path: Path, probe=None):
     """Digest list/transcript-relevant session rows, excluding unrelated tables.
 
     ``gateway_heartbeats`` shares state.db and writes every minute. Using the
@@ -240,24 +244,23 @@ def _session_db_content_sig(db_path: Path):
     changed (#98005). Cache behind the DB/WAL mtime, then inspect only the
     sessions columns that drive Desktop projections. Legacy stores safely use
     the subset of columns they have. A failed read after a good digest keeps it:
-    digest -> mtime -> digest would broadcast twice.
+    digest -> mtime -> digest would broadcast twice. *probe* is the watcher's
+    (mtime, size) store key, so a WAL append under a coarse mtime still re-reads.
     """
     return _db_content_sig(
-        db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
-
-
-# (mtime, size) of a store and its WAL, per path. The digest above re-reads the sessions table on every
-# pass whose mtime is inside the racy window, and on a gateway that serves several profiles some store is
-# always inside it -- that made sessions.changed a full table read per store per 0.5 s tick (0.45 s of
-# work per 0.5 s tick with 26 stores: the resident ~1-core idle burn, SHA-5750). A commit appends WAL
-# frames, so the size moves even when the coarse mtime does not; an unmoved key answers from the digest
-# cache instead of the table.
-_UNSETTLED_KEY = object()
-_sessions_store_key_cache: dict[str, object] = {}
+        db_path, _sessions_db_sig_cache, _session_rows_sig,
+        fallback=lambda mtime: (_MTIME_FALLBACK, mtime), probe=probe)
 
 
 def _store_change_key(db_path: Path):
-    """(mtime_ns, size) of ``db_path`` and its WAL -- two stats, against a full sessions-table read."""
+    """(mtime_ns, size) of ``db_path`` and its WAL -- two stats, against a full sessions-table read.
+
+    The change key for both digest caches (sessions, hosted rooms): the digest itself re-reads while its
+    mtime is inside the racy window, and on a gateway that serves several profiles some store is always
+    inside it -- that made sessions.changed a full table read per store per 0.5 s tick (0.45 s of work per
+    0.5 s tick with 26 stores: the resident ~1-core idle burn, SHA-5750). A commit appends WAL frames, so
+    the size moves even when the coarse mtime does not; an unmoved key answers from the digest cache.
+    """
     key = []
     for candidate in (db_path, db_path.with_name(f"{db_path.name}-wal")):
         try:
@@ -267,27 +270,6 @@ def _store_change_key(db_path: Path):
         else:
             key.append((stat.st_mtime_ns, stat.st_size))
     return tuple(key)
-
-
-def _session_db_content_sig_gated(db_path: Path):
-    """``_session_db_content_sig`` behind the store-change key, so an unwritten store costs two stats.
-
-    ``_session_db_content_sig`` itself is unchanged (its racy-mtime rule still governs a read); this only
-    decides *whether* to call it. The post-read re-key keeps that rule's promise: if a commit landed while
-    the rows were being read, the answer may predate it, so the entry is left unsettled and the next pass
-    re-reads -- the same "never cache a racily clean answer" intent, but triggered by a real write instead
-    of by every pass for ``utils.RACY_MTIME_WINDOW_NS`` after one.
-    """
-    cache_key = str(db_path)
-    key = _store_change_key(db_path)
-    if _sessions_store_key_cache.get(cache_key) == key:
-        cached = _sessions_db_sig_cache.get(cache_key)
-        if cached is not None:
-            return cached[1]
-    signature = _session_db_content_sig(db_path)
-    after = _store_change_key(db_path)
-    _sessions_store_key_cache[cache_key] = after if after == key else _UNSETTLED_KEY
-    return signature
 
 
 # Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and
@@ -303,6 +285,19 @@ def _settled_mtime(mtime):
     if mtime is None or mtime_is_racy(mtime):
         return _RACY_MTIME
     return mtime
+
+
+def _settled_key(key):
+    """``key`` when it is safe to cache an answer under, else a never-matching sentinel.
+
+    A plain mtime key stays racy for ``utils.RACY_MTIME_WINDOW_NS``: a write in the same coarse tick
+    leaves it equal, so it must not become a cache hit that pass. A ``_store_change_key`` answer —
+    ``((mtime, size) | None, ...)`` — needs no such rule: a commit appends WAL frames, so its size moves,
+    and the key is read *before* the answer, so a commit landing during the read leaves the cached key
+    behind the store and the next pass re-reads."""
+    if not isinstance(key, tuple):
+        return _settled_mtime(key)
+    return key
 
 
 def _watched_homes() -> tuple[Path, ...]:
@@ -322,7 +317,8 @@ def _sessions_sig():
     """
     from persistence_assembly import profile_scope, store_location
     locations = (store_location(profile_scope(home=root)) for root in _watched_homes())
-    return tuple(None if location is None else _session_db_content_sig_gated(location) for location in locations)
+    return tuple(None if location is None
+                 else _session_db_content_sig(location, probe=_store_change_key) for location in locations)
 
 
 def _projects_sig():
@@ -435,7 +431,7 @@ def _groups_sig() -> dict:
     rooms: dict[str, list] = {}
     for store, (target, placement) in stores.items():
         read = partial(_room_rows_sig, target, placement)
-        for room_id, part in (_db_content_sig(store, _room_store_sig_cache, read) or {}).items():
+        for room_id, part in (_db_content_sig(store, _room_store_sig_cache, read, probe=_store_change_key) or {}).items():
             rooms.setdefault(room_id, []).append((str(store), part))
     for service in services:
         with contextlib.suppress(Exception):  # health: allow BLE001 -- one broken service must not blind the rest
