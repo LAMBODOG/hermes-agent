@@ -1199,10 +1199,16 @@ def book_boot_failures(conn: sqlite3.Connection, board: Optional[str] = None) ->
     with a NULL ``error`` / NULL ``outcome`` run row: the "silent spawn death" that
     t_152b1337 mis-attributed to engine pins across runs 13691/13707/13710 (#SHA-5738).
 
-    Inside the window, a dead host-local PID whose run is still open and silent gets its
-    captured stderr written to ``task_runs.error`` plus a ``boot_failure`` event. Status,
-    claim and run stay untouched — ``detect_crashed_workers`` owns the reclaim, and it
-    merges this note into the error it finally closes the row with (``_boot_noted_error``).
+    A dead worker can leave that same open, silent run behind a card in ANY lane, and
+    ``detect_crashed_workers`` only ever looks at ``running`` — so the measured incident shape
+    (the card in ``review``, its run row open and silent for 2h+) was invisible to every sweep.
+    ``review``/``ready`` rows are therefore booked too, with NO upper elapsed bound: nothing
+    else closes their run, so finding one hours later is exactly the case to make loud.
+
+    A dead host-local PID whose run is still open and silent gets its captured stderr written
+    to ``task_runs.error`` plus a ``boot_failure`` event. Status, claim and run stay untouched —
+    ``detect_crashed_workers`` owns the reclaim of a ``running`` row, and it merges this note
+    into the error it finally closes the row with (``_boot_noted_error``).
     """
     window = _resolve_boot_failure_window_seconds()
     if window <= 0:
@@ -1210,31 +1216,62 @@ def book_boot_failures(conn: sqlite3.Connection, board: Optional[str] = None) ->
     now = int(time.time())
     host_prefix = _kb._host_prefix()
     rows = conn.execute(
-        "SELECT t.id, t.worker_pid, t.worker_started_at, t.claim_lock, t.current_run_id, "
+        "SELECT t.id, t.status AS task_status, t.current_run_id, "
+        "       t.worker_pid AS task_worker_pid, t.worker_started_at AS task_worker_started_at, "
+        "       t.claim_lock AS task_claim_lock, "
+        "       r.claim_lock AS run_claim_lock, r.worker_pid AS run_worker_pid, "
+        "       r.worker_started_at AS run_worker_started_at, "
         "       r.started_at AS run_started_at, r.error AS run_error, r.ended_at AS run_ended_at "
         "FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.worker_pid IS NOT NULL"
+        "WHERE t.status IN ('running', 'review', 'ready')"
     ).fetchall()
     booked: list[str] = []
     for row in rows:
-        if not (row["claim_lock"] or "").startswith(host_prefix):
+        # Ownership: the task lock first, then the run's. The lane claim sweep clears the
+        # TASK lock (never the run row), so a review row swept earlier in this same tick
+        # would otherwise lose the only proof that the dead pid was ours.
+        lock = row["task_claim_lock"] or row["run_claim_lock"]
+        if not (lock or "").startswith(host_prefix):
             continue
         if row["run_ended_at"] is not None or row["run_error"]:
             continue
-        started = _kb._to_epoch(row["run_started_at"]) or _kb._to_epoch(_kb._row_get(row, "worker_started_at"))
+        pid = _kb._opt_int(row["task_worker_pid"]) or _kb._opt_int(row["run_worker_pid"])
+        if pid is None:
+            continue
+        fingerprint = (
+            _kb._row_get(row, "task_worker_started_at") or _kb._row_get(row, "run_worker_started_at")
+        )
+        started = _kb._to_epoch(row["run_started_at"]) or _kb._to_epoch(fingerprint)
         if started is None:
             continue
         elapsed = now - started
-        if elapsed < 0 or elapsed > window:
+        if elapsed < 0:
             continue
-        pid = int(row["worker_pid"])
-        if _worker_alive(pid, _kb._row_get(row, "worker_started_at")):
+        lane_status = row["task_status"]
+        # The launch window is what tells a BOOT death apart from a mid-run one on a ``running``
+        # row (the crash sweep owns it afterwards). A ``review``/``ready`` row has no other
+        # sweep at all, so age is not a reason to stay silent.
+        if lane_status == "running" and elapsed > window:
+            continue
+        if _worker_alive(pid, fingerprint):
             continue
         tail = _boot_stderr_tail(row["id"], board)
-        error = (
-            f"{_BOOT_FAILURE_PREFIX} worker pid {pid} died {elapsed}s after start with no output"
-            + (f" — stderr: {tail}" if tail else " (no worker log captured)")
-        )[:_BOOT_FAILURE_ERROR_MAX]
+        # Keep the structured head (pid, elapsed) AND the tail of the stderr: a real interpreter
+        # traceback is longer than the cap, and its last line is the exception that killed the
+        # worker. Only the middle of the traceback is allowed to fall off.
+        if lane_status == "running":
+            head = f"worker pid {pid} died {elapsed}s after start with no output"
+        else:
+            head = (
+                f"worker pid {pid} left its {lane_status} run open and silent "
+                f"({elapsed}s after start, no output)"
+            )
+        room = max(0, _BOOT_FAILURE_ERROR_MAX - len(_BOOT_FAILURE_PREFIX) - 1 - len(head) - len(" — stderr: "))
+        if tail:
+            detail = f"{head} — stderr: {tail[-room:] if room else ''}"
+        else:
+            detail = f"{head} (no worker log captured)"
+        error = f"{_BOOT_FAILURE_PREFIX} {detail}"
         with _kb.write_txn(conn):
             updated = conn.execute(
                 "UPDATE task_runs SET error = ? WHERE id = ? AND ended_at IS NULL AND error IS NULL",
@@ -1246,6 +1283,7 @@ def book_boot_failures(conn: sqlite3.Connection, board: Optional[str] = None) ->
                 "pid": pid,
                 "elapsed_seconds": elapsed,
                 "window_seconds": window,
+                "status": lane_status,
                 "stderr_tail": tail,
             }, run_id=int(row["current_run_id"]))
         booked.append(row["id"])

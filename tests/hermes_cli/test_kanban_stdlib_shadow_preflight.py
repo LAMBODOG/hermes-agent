@@ -9,15 +9,23 @@ could write a log line, so the run row stayed ``running`` with a NULL error and 
 
 Three defects, one per test group:
   1. no pre-spawn preflight for stdlib shadowing (the card must be quarantined, the file named),
-  2. a boot-dead worker left its run row with an empty ``error``,
+  2. a boot-dead worker left its run row with an empty ``error`` — including the measured
+     incident shape, where the card was in ``review`` and not ``running``,
   3. ``release_stale_claims`` swept only ``running`` rows, so an expired ``claim_lock`` on a
-     ``review`` row parked the card forever (both lane queries require ``claim_lock IS NULL``).
+     ``review`` row parked the card forever (both lane queries require ``claim_lock IS NULL``) —
+     and the lane sweep must release only a DEAD worker's claim, never a live one's.
 """
 
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
+
+# The ``board`` fixture swaps ``subprocess.Popen`` for a fake (it collects dispatched argv), but the
+# macOS liveness path shells out to ``ps`` to spot zombies, so a live-PID probe needs the real class
+# back. Captured here, before any fixture can patch it.
+_REAL_POPEN = subprocess.Popen
 
 _ENUM_TRACEBACK = (
     '  File "/opt/python-3.14.9/lib/python3.14/socket.py", line 58, in <module>\n'
@@ -25,6 +33,23 @@ _ENUM_TRACEBACK = (
     '  File "<workspace>/enum.py", line 6, in <module>\n'
     "    import json, sqlite3, glob, sys\n"
     "AttributeError: module 'enum' has no attribute 'global_enum'\n"
+)
+
+# Measured on the t_0d81662c proof run (2026-12-01): a worker that dies inside the launch window
+# leaves far more than _BOOT_FAILURE_ERROR_MAX characters of traceback in its merged log.
+_LONG_TRACEBACK = (
+    'Traceback (most recent call last):\n'
+    '  File "<venv>/lib/python3.14/site-packages/hermes_cli/kanban_worker_client.py", line 41, in <module>\n'
+    "    from hermes_cli import kanban_worker_boot\n"
+    '  File "<venv>/lib/python3.14/site-packages/hermes_cli/kanban_worker_boot.py", line 63, in <module>\n'
+    "    from pm.environments import activate_dependencies\n"
+    '  File "<venv>/lib/python3.14/site-packages/pm/environments.py", line 636, in activate_dependencies\n'
+    "    environment = payload_venv(project_root)\n"
+    '  File "<venv>/lib/python3.14/site-packages/pm/environments.py", line 230, in payload_venv\n'
+    "    payload = _payload_manifest(root)\n"
+    '  File "<venv>/lib/python3.14/site-packages/pm/environments.py", line 197, in _payload_manifest\n'
+    '    manifest = json.loads(path.read_text(encoding="utf-8-sig"))\n'
+    "AttributeError: module 'json' has no attribute 'loads'\n"
 )
 
 
@@ -132,7 +157,7 @@ def test_a_clean_workspace_still_spawns(board, tmp_path):
     assert task.status == "running" and task.worker_pid == 424242
 
 
-def _silent_boot_death(board, tmp_path, monkeypatch):
+def _silent_boot_death(board, tmp_path, monkeypatch, log_text=None):
     """Drive a real dispatch to the incident state: worker pid dead, run open, error NULL."""
     from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
     from hermes_cli.kanban_db_connect import connect_closing
@@ -151,7 +176,7 @@ def _silent_boot_death(board, tmp_path, monkeypatch):
         # The worker's merged stdout+stderr: the interpreter's own traceback, nothing else.
         path = kb.worker_log_path(task_id, board="work")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_ENUM_TRACEBACK, encoding="utf-8")
+        path.write_text(log_text or _ENUM_TRACEBACK, encoding="utf-8")
         runs = kb.list_runs(conn, task_id)
         assert len(runs) == 1 and runs[0].ended_at is None
         # BEFORE the fix this is the whole bug: the card reads ``running``, the pid is dead and
@@ -175,6 +200,29 @@ def test_a_worker_dying_at_interpreter_start_books_a_boot_failure(board, tmp_pat
     assert "global_enum" in run.error and "99999" in run.error
     assert any(e.kind == "boot_failure" and e.payload["stderr_tail"] for e in events)
     assert "boot failure:" in run.error
+
+
+def test_the_booked_error_still_names_the_exception_when_the_traceback_is_long(
+    board, tmp_path, monkeypatch
+):
+    """The run-row ``error`` is clipped — it must clip boilerplate, never the exception.
+
+    Clipping the composed message from the FRONT preserved only ``  File ...`` noise and dropped
+    the ``AttributeError`` that says what happened; measured live on the t_0d81662c proof run.
+    """
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    task_id = _silent_boot_death(board, tmp_path, monkeypatch, log_text=_LONG_TRACEBACK)
+    with connect_closing(board="work") as conn:
+        dispatch.dispatch_once(conn, board="work")
+        run = kb.list_runs(conn, task_id)[0]
+
+    assert len(_LONG_TRACEBACK) > dispatch._BOOT_FAILURE_ERROR_MAX
+    assert run.error.startswith("boot failure:")
+    assert "99999" in run.error, "the structured head (pid) must survive the clip"
+    assert "AttributeError: module 'json' has no attribute 'loads'" in run.error
+    assert len(run.error) <= dispatch._BOOT_FAILURE_ERROR_MAX
 
 
 def test_the_reclaim_keeps_the_booked_boot_stderr(board, tmp_path, monkeypatch):
@@ -231,3 +279,167 @@ def test_an_expired_review_claim_is_cleared_in_one_tick_and_the_card_dispatches(
     assert [s[0] for s in result.spawned] == [task_id]
     assert task.claim_lock and task.claim_lock != "scooby.local:80346"
     assert task.claim_expires is not None and task.claim_expires > int(_time.time())
+
+
+def test_an_expired_review_claim_is_released_only_when_its_worker_is_dead(board, tmp_path, monkeypatch):
+    """The sweep above must not orphan a working run: a LIVE worker keeps its lane claim.
+
+    Three ``review`` rows, one ``release_stale_claims`` pass:
+
+      LIVE     — expired claim, ``worker_pid`` is a genuinely live process whose spawn
+                 fingerprint matches: the lock is KEPT and the TTL is extended
+                 (``claim_extended`` reason ``pid_alive``). Releasing it here is the measured
+                 defect (``alive_released = True``) — the run was still in flight, its lock had
+                 merely outlived the TTL because a tool-free call emits no heartbeat.
+      DEAD     — expired claim, ``worker_pid`` names no process: released in ONE tick, event
+                 ``stale_lane_claim_released`` retained, pid/fingerprint nulled.
+      RECYCLED — the same live PID with a fingerprint that does not match (post-reboot reuse):
+                 still a dead worker, still released.
+    """
+    import os
+    import sys
+    import time as _time
+
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    _profile, _spawned = board
+    workspace = _workspace(tmp_path, "clean")
+
+    # A genuine live process, monitored by the same helpers the dispatcher uses.
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    child = _REAL_POPEN([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        live_pid = child.pid
+        live_fp = dispatch._process_fingerprint(live_pid)
+        assert live_fp
+        assert dispatch._worker_alive(live_pid, live_fp) is True   # PROBE SELF-CHECK
+        dead_pid = 999999  # no such process on this host
+        assert dispatch._worker_alive(dead_pid, None) is False
+
+        host = kb._host_prefix()
+        expired = int(_time.time()) - 600
+
+        with connect_closing(board="work") as conn:
+            def seed(suffix, pid, fingerprint):
+                task_id = kb.create_task(
+                    conn, title=f"review {suffix}", assignee="worker", board="work",
+                    workspace_kind="dir", workspace_path=str(workspace),
+                )
+                with kb.write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'review', claim_lock = ?, claim_expires = ?, "
+                        "worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                        (f"{host}{suffix}", expired, pid, fingerprint, task_id),
+                    )
+                return task_id
+
+            def snapshot(task_id):
+                row = conn.execute(
+                    "SELECT status, claim_lock, claim_expires, worker_pid, worker_started_at "
+                    "FROM tasks WHERE id = ?", (task_id,),
+                ).fetchone()
+                assert row is not None
+                return dict(row)
+
+            t_live = seed("80111", live_pid, live_fp)
+            t_dead = seed("80222", dead_pid, None)
+            t_recycled = seed("80333", live_pid, "1")
+
+            released_count = kb.release_stale_claims(conn)
+            rows = {t: snapshot(t) for t in (t_live, t_dead, t_recycled)}
+            events = {t: kb.list_events(conn, t) for t in (t_live, t_dead, t_recycled)}
+
+        # LIVE arm: the claim survives, extended, reason ``pid_alive``
+        assert rows[t_live]["claim_lock"] == f"{host}80111"
+        assert rows[t_live]["claim_expires"] is not None
+        assert rows[t_live]["claim_expires"] > expired
+        assert rows[t_live]["worker_pid"] == live_pid
+        assert [e for e in events[t_live] if e.kind == "stale_lane_claim_released"] == []
+        extended = [e for e in events[t_live] if e.kind == "claim_extended"]
+        assert extended and extended[-1].payload["reason"] == "pid_alive"
+        assert extended[-1].payload["worker_pid"] == live_pid
+        assert extended[-1].payload["status"] == "review"
+
+        # DEAD arm: released in ONE tick, fingerprint nulled with the pid
+        assert released_count == 2
+        assert rows[t_dead]["claim_lock"] is None
+        assert rows[t_dead]["claim_expires"] is None
+        assert rows[t_dead]["worker_pid"] is None
+        assert rows[t_dead]["worker_started_at"] is None
+        released = [e for e in events[t_dead] if e.kind == "stale_lane_claim_released"]
+        assert released and released[-1].payload["status"] == "review"
+        assert released[-1].payload["worker_pid"] == dead_pid
+
+        # RECYCLED arm: a live PID with a foreign fingerprint is a dead worker
+        assert rows[t_recycled]["claim_lock"] is None
+        assert rows[t_recycled]["worker_pid"] is None
+        assert [e for e in events[t_recycled] if e.kind == "stale_lane_claim_released"]
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_a_review_row_left_by_a_boot_dead_worker_is_booked_not_silent(board, tmp_path, monkeypatch):
+    """The measured incident shape: the card was in ``review``, not ``running``.
+
+    ``detect_crashed_workers`` and the original ``book_boot_failures`` both filtered
+    ``status = 'running'``, so a boot-dead worker whose card had already been handed to (or
+    left in) the review lane kept an open run with a NULL error for 2h+ (t_152b1337, runs
+    13691/13707/13710). Booking must reach that row, and age must not silence it: nothing else
+    closes a non-running row's run.
+    """
+    import time as _time
+
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    _profile, spawned = board
+    workspace = _workspace(tmp_path, "review-boot")
+    monkeypatch.setattr(
+        "subprocess.Popen",
+        lambda command, **kw: spawned.append(command) or SimpleNamespace(pid=99999),
+    )
+    now = int(_time.time())
+    with connect_closing(board="work") as conn:
+        task_id = kb.create_task(
+            conn, title="review boot", assignee="worker", board="work",
+            workspace_kind="dir", workspace_path=str(workspace),
+        )
+        dispatch.dispatch_once(conn, board="work")
+        assert kb.get_task(conn, task_id).status == "running"
+        path = kb.worker_log_path(task_id, board="work")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_ENUM_TRACEBACK, encoding="utf-8")
+        # The incident state: the card sits in ``review`` behind an expired claim, its run
+        # started two hours ago and is still open and silent.
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? WHERE task_id = ?", (now - 7200, task_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'review', claim_expires = ? WHERE id = ?",
+                (now - 600, task_id),
+            )
+        run_id = kb.list_runs(conn, task_id)[0].id
+        before = conn.execute(
+            "SELECT ended_at, error, outcome FROM task_runs WHERE id = ?", (run_id,),
+        ).fetchone()
+        assert before["ended_at"] is None and before["error"] is None and before["outcome"] is None
+
+        result = dispatch.dispatch_once(conn, board="work")
+        booked = conn.execute(
+            "SELECT ended_at, error FROM task_runs WHERE id = ?", (run_id,),
+        ).fetchone()
+        events = kb.list_events(conn, task_id)
+        final_status = kb.get_task(conn, task_id).status
+
+    assert task_id in result.boot_failures
+    assert booked["error"] and booked["error"].startswith("boot failure:")
+    assert "99999" in booked["error"] and "global_enum" in booked["error"]
+    assert "review" in booked["error"]
+    boot_events = [e for e in events if e.kind == "boot_failure"]
+    assert boot_events and boot_events[-1].payload["status"] == "review"
+    assert boot_events[-1].payload["stderr_tail"]
+    # The card itself is still handed back to the lane: booking is evidence, not a new block.
+    assert final_status in ("review", "running")

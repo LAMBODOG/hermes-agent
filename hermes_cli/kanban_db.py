@@ -2798,16 +2798,26 @@ def _release_expired_lane_claim(conn: sqlite3.Connection, row: sqlite3.Row, now:
     """Clear an expired claim on a ``review``/``ready`` row; True when one was released.
 
     No worker is terminated and no failure is counted: these lanes are only claimed by a worker
-    that has already bound a PID (``_set_worker_pid``), so a lock here outlived its run without
-    its terminal call. The row's status is left exactly as it is — only the dead claim goes.
+    that has already bound a PID (``_set_worker_pid``), so a lock here usually outlived its run
+    without its terminal call. The row's status is left exactly as it is — only the dead claim goes.
+
+    A LIVE worker is the exception, and it is what decides the release. The claim is only ever
+    written by ``_set_worker_pid``, so a live (and not recycled) worker means the run is STILL IN
+    FLIGHT and the lock merely outlived its TTL — a slow model sitting inside one tool-free LLM call
+    emits no heartbeat at all (#23025). Releasing it there orphans a working run, and because both
+    lane queries require ``claim_lock IS NULL`` the dispatch loop then spawns a SECOND worker beside
+    the live one. So the liveness check gates the release itself, exactly as it does on the
+    ``running`` lane: a live PID extends the claim, only a DEAD (or recycled) PID is released.
     """
     pid = _opt_int(row["worker_pid"])
-    pid_dead = pid is None or not _worker_alive(pid, _row_get(row, "worker_started_at"))
+    if pid is not None and _worker_alive(pid, _row_get(row, "worker_started_at")):
+        _extend_expired_lane_claim(conn, row, now, pid)
+        return False
     with write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL"
-            + (", worker_pid = NULL, worker_started_at = NULL" if pid_dead else "")
-            + " WHERE id = ? AND status = ? AND claim_lock IS ? "
+            "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status = ? AND claim_lock IS ? "
             "AND claim_expires IS NOT NULL AND claim_expires < ?",
             (row["id"], row["status"], row["claim_lock"], now),
         )
@@ -2820,6 +2830,45 @@ def _release_expired_lane_claim(conn: sqlite3.Connection, row: sqlite3.Row, now:
             "worker_pid": pid,
             "now": now,
         })
+    return True
+
+
+def _extend_expired_lane_claim(
+    conn: sqlite3.Connection, row: sqlite3.Row, now: int, pid: int,
+) -> bool:
+    """Extend an expired ``review``/``ready`` claim whose worker is still alive; True when it landed.
+
+    The lane analogue of ``_extend_live_stale_claim`` (whose CAS is fixed to ``status = 'running'``):
+    same ``claim_extended`` event and same ``pid_alive`` reason, CAS on the same expired lock AND the
+    row's own status so a concurrent reclaimer wins cleanly. Holding the lock keeps the card out of
+    the lane query — the live worker still owns it and its terminal call releases it normally.
+    """
+    new_expires = now + _resolve_claim_ttl_seconds()
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = ? "
+            "  AND claim_lock IS ? "
+            "  AND claim_expires IS NOT NULL "
+            "  AND claim_expires < ?",
+            (new_expires, row["id"], row["status"], row["claim_lock"], now),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _extend_run_claim(conn, row["id"], new_expires)
+        _append_event(
+            conn, row["id"], "claim_extended",
+            {
+                "reason": "pid_alive",
+                "worker_pid": pid,
+                "claim_lock": row["claim_lock"],
+                "claim_expires_was": _to_epoch(row["claim_expires"]),
+                "claim_expires_now": new_expires,
+                "status": row["status"],
+                "last_heartbeat_at": _to_epoch(_row_get(row, "last_heartbeat_at")),
+            },
+            run_id=run_id,
+        )
     return True
 
 
