@@ -8,11 +8,20 @@ the header onto ``agent.last_served_model`` (``None`` when the response carried 
 value never outlives the request that produced it). Consumers: ``agent/turn_finalizer.py``
 (result ``served_model`` / ``requested_model``) and the opt-in gateway footer field
 ``served_model`` (``gateway/runtime_footer.py``). Fail-open everywhere.
+
+The same module owns the per-session LEDGER of every model/provider that answered
+(``record_served_model`` / ``served_models_for_session``). A Kanban worker's terminal
+tool call has no agent reference — dispatch passes task/session ids only — so the turn
+loop records each answered response here and ``tools/kanban_tools`` reads the worker's
+own session ledger when it closes the run. That is how ``task_runs.metadata.models_served``
+gains machine evidence instead of being reconstructed from an agent.log by hand.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -66,3 +75,79 @@ def result_model_fields(agent: Any) -> dict[str, Optional[str]]:
         if primary and primary != agent.model:
             requested, served = primary, agent.model
     return {"requested_model": requested, "served_model": served or None}
+
+
+# --- Per-session ledger: what actually answered (SHA-5771) ---------------------
+#
+# ``task_runs.metadata.models_served`` is the evidence review-independence reads, but it
+# is produced per API call, deep inside the turn loop, while the terminal Kanban tool has
+# no agent object to ask (``model_tools._execute_tool`` passes task/session ids only). The
+# loop therefore records every answered response here, keyed by the session id that
+# ``agent_init_session`` also exports as ``HERMES_SESSION_ID``, and the Kanban tools read
+# the worker's own session when they close the run. Bounded and fail-open: this is
+# evidence plumbing, never a reason to fail a request.
+
+LEDGER_MAX_SESSIONS = 32
+LEDGER_MAX_MODELS = 16
+
+_LEDGER: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+_LEDGER_LOCK = threading.Lock()
+
+
+def record_served_model(
+    session_id: Optional[str],
+    *,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    requested_model: Optional[str] = None,
+    source: str = "api-call",
+) -> None:
+    """Remember one answered response for ``session_id`` (unique model+provider, bounded)."""
+    sid = str(session_id or "").strip()
+    served = str(model or "").strip() or str(requested_model or "").strip()
+    if not sid or not served:
+        return
+    entry: dict[str, Any] = {
+        "model": served,
+        "provider": str(provider or "").strip() or "unknown",
+        "source": source,
+        "calls": 1,
+    }
+    requested = str(requested_model or "").strip()
+    if requested and requested != served:
+        # A proxy header names the deployment that really answered; keep the alias we asked
+        # for beside it so a reader can tell a routing hop from a fallback.
+        entry["requested_model"] = requested
+    try:
+        with _LEDGER_LOCK:
+            entries = _LEDGER.get(sid)
+            if entries is None:
+                entries = []
+                _LEDGER[sid] = entries
+            for existing in entries:
+                if existing.get("model") == entry["model"] and existing.get("provider") == entry["provider"]:
+                    existing["calls"] = int(existing.get("calls") or 1) + 1
+                    _LEDGER.move_to_end(sid)
+                    return
+            entries.append(entry)
+            del entries[:-LEDGER_MAX_MODELS]
+            _LEDGER.move_to_end(sid)
+            while len(_LEDGER) > LEDGER_MAX_SESSIONS:
+                _LEDGER.popitem(last=False)
+    except Exception:  # pragma: no cover - evidence plumbing must never break a request
+        logger.debug("served-model ledger write skipped", exc_info=True)
+
+
+def served_models_for_session(session_id: Optional[str]) -> list[dict[str, Any]]:
+    """Copy of the models that answered in ``session_id`` (empty when nothing is known)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    with _LEDGER_LOCK:
+        return [dict(entry) for entry in _LEDGER.get(sid, ())]
+
+
+def _reset_ledger_for_tests() -> None:
+    """Test hook: drop every session's ledger."""
+    with _LEDGER_LOCK:
+        _LEDGER.clear()

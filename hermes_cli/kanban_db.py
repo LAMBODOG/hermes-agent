@@ -1863,6 +1863,54 @@ def _json_or_null(obj: Any) -> Optional[str]:
     return json.dumps(obj, ensure_ascii=False) if obj else None
 
 
+# --- served-model evidence on a closing run (SHA-5771) ------------------------
+# review_independence and review-pin-guard prove review independence from
+# task_runs.metadata.models_served. The agent loop records which model actually answered
+# (agent.served_model ledger) and the worker's own terminal tool stamps it onto the run
+# (tools/kanban_tools._stamp_worker_session_metadata). A worker run that still carries no
+# entry MUST say so: an empty field is indistinguishable from "never written", and the
+# gate then pages UNKNOWN-FAMILY forever instead of reporting a missing measurement.
+
+SERVED_MODEL_UNKNOWN = {"model": "unknown", "provider": "unknown", "evidence": "missing"}
+
+
+def has_served_model_evidence(metadata: Optional[dict]) -> bool:
+    """True when *metadata* names at least one non-``unknown`` model that answered."""
+    entries = metadata.get("models_served") if isinstance(metadata, dict) else None
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = str(entry.get("model") or "").strip().lower()
+        if model and model != "unknown":
+            return True
+    return False
+
+
+def served_model_metadata(metadata: Optional[dict], *, worker_run: bool) -> tuple[Optional[dict], bool]:
+    """Guarantee a worker run says what answered, or records an explicit ``unknown``.
+
+    Returns ``(metadata, missing)``: when ``missing`` the caller emits a
+    ``served_model_missing`` event and a WARNING with the closing run id. Non-worker
+    transitions (operator CLI completion, human review approval) are untouched — they
+    never claimed to be a worker run, and marking them unknown would be a false report.
+    """
+    if not worker_run or has_served_model_evidence(metadata):
+        return metadata, False
+    out = dict(metadata or {})
+    out["models_served"] = [dict(SERVED_MODEL_UNKNOWN)]
+    return out, True
+
+
+def _log_served_model_missing(task_id: str, run_id: Optional[int]) -> None:
+    _log.warning(
+        "kanban: run %s on %s closed with no served-model evidence; recorded "
+        "models_served=[unknown] — review independence cannot be proven for this run",
+        run_id, task_id,
+    )
+
+
 def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Current ``tasks.status`` for ``task_id``, or ``None`` when no such row."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -2650,6 +2698,10 @@ def complete_task(
         # _claim_is_live for what "live" means.
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
             raise LiveClaimError(task_id)
+        # A closing worker run must carry what answered, or say it does not know
+        # (SHA-5771). Operator/human approvals never held a claim, so they are exempt.
+        worker_run = bool((metadata or {}).get("worker_session_id")) or bool(trow and trow["worker_pid"])
+        metadata, served_missing = served_model_metadata(metadata, worker_run=worker_run)
         sql = """
                 UPDATE tasks
                    SET status       = 'done',
@@ -2684,6 +2736,12 @@ def complete_task(
             run_id = _synthesize_ended_run(
                 conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
             )
+        if served_missing:
+            _append_event(
+                conn, task_id, "served_model_missing",
+                {"reason": "no served-model evidence on the closing run"}, run_id=run_id,
+            )
+            _log_served_model_missing(task_id, run_id)
         event_summary = handoff_summary
         if prior_status == "review" and not event_summary:
             event_summary = _REVIEW_APPROVED_NOTE
@@ -3270,6 +3328,10 @@ def request_review(
                     "(worker ownership) or force=True (explicit operator "
                     "override) instead of clearing the live run's claim",
                 )
+            # The implementer's run is closing: keep what answered, or record unknown
+            # so the reviewer's gate never reads an empty field (SHA-5771).
+            worker_run = bool((metadata or {}).get("worker_session_id")) or bool(trow["worker_pid"])
+            metadata, served_missing = served_model_metadata(metadata, worker_run=worker_run)
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
                 if reviewer is False:
@@ -3337,6 +3399,13 @@ def request_review(
             if staged:
                 payload["artifacts"] = staged
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+            if served_missing:
+                _append_event(
+                    conn, task_id, "served_model_missing",
+                    {"reason": "no served-model evidence on the review handoff run"},
+                    run_id=run_id,
+                )
+                _log_served_model_missing(task_id, run_id)
     except Exception:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
@@ -3366,17 +3435,25 @@ def _nonblank_str(value: Any) -> Optional[str]:
 
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
+    metadata: Optional[dict] = None,
 ) -> tuple[bool, Optional[str]]:
     """Close an active reviewer run (claimed from ``review``) and hand the task
     back to the implementer from the latest ``review_requested`` event, parent
-    gating reapplied. Returns ``(ok, implementer | reason)``."""
+    gating reapplied. Returns ``(ok, implementer | reason)``.
+
+    ``metadata`` is the reviewer run's closing record (worker session id and the
+    served-model evidence the tool stamped). The verdict run used to close with NULL
+    metadata, so the one run that REFUSED the work could not say what answered it —
+    the exact evidence review independence needs (SHA-5771).
+    """
     reason = str(redact_review_value(reason or "")).strip()
     if not reason:
         return False, "reason is required"
 
     with write_txn(conn):
         task_row = conn.execute(
-            "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, assignee, current_run_id, worker_pid FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
         if task_row is None:
             return False, "task not found"
@@ -3385,6 +3462,8 @@ def request_changes(
             return False, "task is not in an active review run"
         if expected_run_id is not None and int(current_run_id) != int(expected_run_id):
             return False, "run_id mismatch"
+        worker_run = bool((metadata or {}).get("worker_session_id")) or bool(task_row["worker_pid"])
+        metadata, served_missing = served_model_metadata(metadata, worker_run=worker_run)
 
         claimed_event = _latest_event(conn, task_id, "claimed", current_run_id)
         claimed_payload = _json_dict(_row_get(claimed_event, "payload"))
@@ -3418,7 +3497,15 @@ def request_changes(
             return False, "task changed during review handoff"
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
+            metadata=metadata,
         )
+        if served_missing:
+            _append_event(
+                conn, task_id, "served_model_missing",
+                {"reason": "no served-model evidence on the reviewer verdict run"},
+                run_id=run_id,
+            )
+            _log_served_model_missing(task_id, run_id)
         _append_event(
             conn,
             task_id,
