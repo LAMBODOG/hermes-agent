@@ -17,6 +17,11 @@ from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
+from agent.served_model import (
+    SERVED_MODEL_EVIDENCE_KEY,
+    served_evidence_fields,
+    served_models_for_session,
+)
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -240,10 +245,49 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
+# task_runs.metadata is worker-writable, so these keys belong to the WRITER, never the
+# caller: a run cannot attest its own served engine (models_served, served_families, the
+# durable mirror) or its own provenance (served_source / served_verified / served_at) any
+# more than it can attest its own role (SHA-5761). served_families is the sibling of
+# models_served and review-pin-guard.run_families reads it as an authoritative family list,
+# so leaving it strippable left the whole evidence channel forgeable one key over
+# (SHA-5771 AR finding 5). The recorder's claim/derived keys are dropped too: a
+# caller-written ``served_source`` would make the recorder treat a forged value as its own
+# earlier output, and ``models_served_claim`` would let it mint a claim no worker made.
+_WRITER_OWNED_METADATA_KEYS = frozenset({
+    "models_served", "models_served_claim",
+    "served_families", "served_families_claim",
+    "served_source", "served_verified", "served_at",
+    SERVED_MODEL_EVIDENCE_KEY, "session_id_claim",
+})
+
+
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
-    """Add trusted worker session id metadata for this worker's own task."""
+    """Add trusted worker evidence for this worker's own task.
+
+    Both fields are machine facts, not model claims: ``worker_session_id`` comes from the
+    dispatcher's env, and ``models_served`` from the agent loop's per-session ledger
+    (``agent.served_model.record_served_model``) — the terminal tool has no agent object,
+    only the session id. A ``models_served`` value supplied in the tool call is DISCARDED:
+    a run cannot attest its own served engine any more than it can attest its own role,
+    or review independence is whatever the reviewer types (SHA-5771).
+
+    The stamped evidence also carries its provenance (``served_source="agent-loop"``,
+    ``served_verified``) and a durable mirror under ``served_model_evidence``, because the
+    host recorder owns ``models_served`` and quarantines any value it cannot corroborate
+    from agent.log — without provenance the machine record is deleted within 30 minutes
+    (SHA-5771 AR finding 4).
+    """
     session_id = _own_task_env(task_id, "HERMES_SESSION_ID")
-    return {**(metadata or {}), "worker_session_id": session_id} if session_id else metadata
+    out = {k: v for k, v in (metadata or {}).items() if k not in _WRITER_OWNED_METADATA_KEYS}
+    if not session_id:
+        return out if metadata is not None else metadata
+    out["worker_session_id"] = session_id
+    served = served_models_for_session(session_id)
+    if served:
+        out["models_served"] = served
+        out.update(served_evidence_fields(served, session_id=session_id))
+    return out
 
 
 def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> None:
@@ -937,9 +981,12 @@ def _handle_request_changes(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_request_changes", args)
     reason = _redact(
         _require_text(args, "reason", "reason is required — describe the changes needed"))
+    # The reviewer's verdict is an ANSWERED run: its served engine belongs on the run
+    # record or the next reader cannot prove who refused the work (SHA-5771).
+    metadata = _stamp_worker_session_metadata(tid, None)
     with _board(args.get("board")) as (kb, conn):
         ok, detail = kb.request_changes(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), metadata=metadata)
         _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 

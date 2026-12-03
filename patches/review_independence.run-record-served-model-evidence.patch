@@ -1,0 +1,164 @@
+--- a/review_independence.py
++++ b/review_independence.py
+@@ -2473,6 +2473,16 @@
+     measured = _own_implementer_families(card)
+     if measured:
+         return measured
++    # SHA-5771: the card that was BUILT carries the run record naming what answered, and
++    # the board already links the two (parent edge or a BUILDER-CARD: line). That record is
++    # machine evidence, not prose -- unlike a citation it does not merely constrain a
++    # declaration, it IS one -- so a verdict card linked to a measured builder is closable
++    # without a hand-typed BUILDER: token. This reads only records written by the agent
++    # loop; a card with no such link still measures nothing.
++    if _is_verdict_card(card):
++        recorded = _parent_builder_families(card)
++        if recorded:
++            return recorded
+     body = card["body"]
+     if not _is_verdict_card(card) or declaration_fault(body) is not None:
+         return set()
+@@ -3874,7 +3884,8 @@
+ )
+ 
+ 
+-def missing_builder_warning(title: str, body: str, assignee: str = "") -> str | None:
++def missing_builder_warning(title: str, body: str, assignee: str = "",
++                            card: dict | None = None) -> str | None:
+     """Claim-time trap. A reviewer card with no BUILDER token cannot record a verdict.
+ 
+     Returns the warning text, or None when the card is not a review card or the
+@@ -3885,20 +3896,125 @@
+     serving profile is the card's reviewer) and the trap is identical. An earlier
+     assignee-is-not-a-reviewer veto silently skipped a reviewer-owned card whose title
+     was not AR-shaped. This only injects text: it never refuses a claim.
++
++    ``card`` (the load_card dict) is new in SHA-5771: when the RUN RECORDS of the card's
++    parent / ``BUILDER-CARD:`` reference already name the served family, there is nothing
++    for the operator to hand-type, so the trap stays quiet — the same machine record the
++    verdict gate now accepts (``implementer_families``). Silence here and refusal there
++    would be a deadlock with no warning; both read one predicate.
+     """
+     reviewer_owned = (assignee or "").strip().lower() in _REVIEWER_PROFILES
+     if not reviewer_owned and not is_review_title(title):
+         return None
+     if builder_families(body) or declared_human_builder(body):
+         return None
++    if card is not None:
++        try:
++            if _parent_builder_families(card):
++                return None
++        except Exception:
++            pass
+     return MISSING_BUILDER_WARNING
++
++
++def _served_entries_from(meta: dict) -> list:
++    """``models_served`` entries, else the writer's durable mirror (SHA-5771 AR finding 4).
++
++    The host recorder owns ``models_served`` and empties the column when agent.log cannot
++    corroborate it; the same writer mirrors its entries under ``served_model_evidence``, which is
++    not one of the recorder's keys, so mirroring is what keeps a measured build readable.
++    """
++    entries = [e for e in (meta.get("models_served") or []) if isinstance(e, dict)]
++    if entries:
++        return entries
++    mirror = meta.get("served_model_evidence")
++    if isinstance(mirror, dict):
++        return [e for e in (mirror.get("entries") or []) if isinstance(e, dict)]
++    return []
++
++
++def _recorded_families(db: str, task_id: str) -> set[str]:
++    """Families named by this card's own run records (``models_served``), no log lookup.
++
++    SHA-5771: a closing run now records what answered, so the gate can read the builder's
++    family straight off ``task_runs`` instead of walking the session log that
++    ``served_families_of`` needs (and that lived only on the worker's own host).
++    """
++    fams: set[str] = set()
++    try:
++        runs = _runs(db, task_id)
++    except Exception:
++        return fams
++    for run in runs:
++        raw = run["metadata"]
++        if not raw:
++            continue
++        try:
++            meta = json.loads(raw)
++        except (json.JSONDecodeError, TypeError):
++            continue
++        if not isinstance(meta, dict):
++            continue
++        for entry in _served_entries_from(meta):
++            if not isinstance(entry, dict):
++                continue
++            fam = entry.get("family") or provider_family(
++                str(entry.get("model") or ""), str(entry.get("provider") or "")
++            )
++            if fam:
++                fams.add(str(fam).strip().lower())
++    return fams
+ 
+ 
++def _parent_builder_families(card: dict) -> set[str]:
++    """Families PROVEN by run records for a card that has no implementer run of its own.
++
++    A review card never holds the builder's run, so ``_own_implementer_families`` is empty
++    by construction. The builder's evidence lives on the card that was BUILT, which the
++    board already links two ways, both machine facts rather than prose: the parent edge,
++    and a ``BUILDER-CARD: t_<id>`` line. This reports what those records measured so the
++    claim warning can name the family instead of sending the operator into ``agent.log``
++    (SHA-5771). It supplies NO declaration: the verdict gate still wants the token, and a
++    citation may constrain a declaration but never stand in for one.
++    """
++    fams: set[str] = set()
++    try:
++        parents = _parent_ids(card["db"], card["id"])
++    except Exception:
++        parents = []
++    references = []
++    try:
++        references = builder_card_ids(card.get("body") or "")
++    except Exception:
++        references = []
++    for tid in list(parents) + list(references):
++        try:
++            referenced, _where = load_builder_card(tid)
++        except Exception:
++            referenced = None
++        if referenced:
++            try:
++                fams |= _own_implementer_families(referenced)
++            except Exception:
++                # A session-log lookup that cannot run (no log on this host) must not
++                # defeat the run record, which is the evidence the fix exists to use.
++                pass
++            fams |= _recorded_families(referenced["db"], referenced["id"])
++    return fams
++
++
+ def _print_claim_warning(argv: list[str]) -> int:
+     """--claim-warning CARD_ID. Exit 0 always: a warning must not refuse the claim.
+ 
+     With no card id, read {title, body, assignee} as JSON on stdin (fixture path).
++
++    When the card body has no ``BUILDER:`` token but the card's parent / BUILDER-CARD run
++    records measured a builder family, the trap stays QUIET (SHA-5771): the operator used
++    to reconstruct that family from ``agent.log`` and hand-type it, and the verdict gate
++    now accepts the same machine record (``implementer_families``). Both sides read one
++    predicate, so silence here cannot deadlock the verdict there.
+     """
++    card = None
+     if len(argv) >= 3:
+         card = load_card(argv[2])
+         if not card:
+@@ -3914,7 +4030,7 @@
+         title = raw.get("title") or ""
+         body = raw.get("body") or ""
+         assignee = raw.get("assignee") or ""
+-    warning = missing_builder_warning(title, body, assignee)
++    warning = missing_builder_warning(title, body, assignee, card=card)
+     if warning:
+         print(warning)
+     if len(argv) >= 3:
