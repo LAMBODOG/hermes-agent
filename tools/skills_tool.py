@@ -46,18 +46,26 @@ def clear_skills_cache() -> None:
     _SKILLS_CACHE.clear()
 
 
-def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
-    """Append ``(dir, mtime_ns, child dir names)`` for *root* and the dirs below it the catalog walks
-    (``iter_skill_index_files``: no excluded dirs, no support dirs of a skill), depth-bounded. The child
-    names, not only mtimes: an install and an uninstall inside one coarse mtime tick (1-2 s on some
-    filesystems) leave every mtime equal, and the change must still show. ~1 ms for 170 dirs."""
-    from agent.skill_utils import EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS
-    try:
-        mtime = os.stat(root).st_mtime_ns
-        with os.scandir(root) as it:
-            entries = list(it)
-    except OSError:
-        return
+# path -> (mtime_ns, sorted child dir names, has SKILL.md). ``scandir`` is the expensive syscall in the
+# catalog signature -- 176 ms to scan this install's 4.2k skill dirs against 17 ms to stat them -- and a
+# directory whose mtime has not moved still lists the same children, so the names are answered from here
+# and only the stat is paid. A directory whose mtime is still inside ``utils.RACY_MTIME_WINDOW_NS`` IS
+# rescanned: an install and an uninstall in one coarse mtime tick leave the mtime equal, and the names
+# are exactly what catches that. Bounded; cleared wholesale, which only costs one re-scan.
+_DIR_CHILDREN_CACHE: dict = {}
+_DIR_CHILDREN_CACHE_MAX = 50_000
+
+
+def _dir_children(root, mtime) -> tuple:
+    """``(sorted child dir names, has SKILL.md)`` for *root*, answered from the mtime-keyed cache when the
+    directory has not moved. *mtime* is the ``st_mtime_ns`` the caller just read."""
+    from utils import mtime_is_racy
+    cache_key = str(root)
+    cached = _DIR_CHILDREN_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime and not mtime_is_racy(mtime):
+        return cached[1], cached[2]
+    with os.scandir(root) as it:
+        entries = list(it)
     names, is_skill = [], False
     for entry in entries:
         with suppress(OSError):
@@ -66,7 +74,27 @@ def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
             elif entry.name == "SKILL.md":
                 is_skill = True
     names.sort()
-    sig.append((str(root), mtime, tuple(names)))
+    children = (tuple(names), is_skill)
+    if len(_DIR_CHILDREN_CACHE) >= _DIR_CHILDREN_CACHE_MAX:
+        _DIR_CHILDREN_CACHE.clear()
+    _DIR_CHILDREN_CACHE[cache_key] = (mtime, *children)
+    return children
+
+
+def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
+    """Append ``(dir, mtime_ns, child dir names)`` for *root* and the dirs below it the catalog walks
+    (``iter_skill_index_files``: no excluded dirs, no support dirs of a skill), depth-bounded. The child
+    names, not only mtimes: an install and an uninstall inside one coarse mtime tick (1-2 s on some
+    filesystems) leave every mtime equal, and the change must still show. Every pass stats each directory;
+    only a settled, unseen or just-written one is scanned (see :func:`_dir_children`), so a steady tree
+    costs ~17 ms per 4.2k dirs instead of ~176 ms -- the watcher runs this every 2 s (SHA-5750)."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS
+    try:
+        mtime = os.stat(root).st_mtime_ns
+        names, is_skill = _dir_children(root, mtime)
+    except OSError:
+        return
+    sig.append((str(root), mtime, names))
     if depth <= 0:
         return
     for name in names:
@@ -74,14 +102,23 @@ def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:
             _dir_tree_signature(os.path.join(root, name), sig, depth - 1)
 
 
-def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
+def _skills_scan_signature(dirs_to_scan, disabled, root_rows=None) -> tuple:
     """Stat-based change signature over every directory the catalog walks; platform is read via
-    ``agent.skill_utils.sys`` so test patches are honored."""
+    ``agent.skill_utils.sys`` so test patches are honored. *root_rows* memoizes one root's rows for the
+    caller's pass: a gateway serves several profiles whose roots overlap (the shared and vendor skill
+    dirs), and re-walking them per scope made one signature pass cost a second (SHA-5750)."""
     from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     sig: list = []
     for d in dirs_to_scan:
-        _dir_tree_signature(str(d), sig)
+        key = str(d)
+        rows = None if root_rows is None else root_rows.get(key)
+        if rows is None:
+            rows = []
+            _dir_tree_signature(key, rows)
+            if root_rows is not None:
+                root_rows[key] = rows
+        sig.extend(rows)
     return (tuple(sig), frozenset(disabled), platform)
 
 

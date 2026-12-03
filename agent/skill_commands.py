@@ -498,29 +498,33 @@ def published_scopes_signature() -> tuple:
     with _publish_lock:
         keys = list(_skill_commands_by_key)
     scopes = sorted({(home, project) for _platform, home, project in keys if home})[:_MAX_WATCHED_SCOPES]
-    rows = [("", None, _skill_dirs_signature())]
+    # One walk per distinct skill root per pass: the served profiles share the shared/vendor roots, so
+    # the walk is memoized across scopes here (SHA-5750 -- a second per pass otherwise).
+    root_rows: dict[str, list] = {}
+    rows = [("", None, _skill_dirs_signature(root_rows))]
     for home, project in scopes:
         home_token = set_hermes_home_override(home)
         # No project: an empty session cwd would fall back to the process cwd; "/" resolves no repo.
         cwd_token = set_session_cwd(project or os.path.sep)
         try:
-            rows.append((home, project, _skill_dirs_signature()))
+            rows.append((home, project, _skill_dirs_signature(root_rows)))
         finally:
             reset_session_cwd(cwd_token)
             reset_hermes_home_override(home_token)
     return tuple(rows)
 
 
-def _skill_dirs_signature() -> Optional[tuple]:
+def _skill_dirs_signature(root_rows=None) -> Optional[tuple]:
     """Stat-cheap change signature of every skill root (the catalog's own: the mtime and child names of
     every directory the catalog walks, depth-bounded, plus the disabled set and the platform). None when
     it cannot be computed (a root that cannot be stat'ed), which keeps the published map rather than
     rescanning on every lookup. Any other error raises: the catalog scan itself takes the same signature
-    unguarded (``tools.skills_tool._skill_catalog``), and a swallowed bug would pin a stale map silently."""
+    unguarded (``tools.skills_tool._skill_catalog``), and a swallowed bug would pin a stale map silently.
+    *root_rows* carries a walk already taken this pass, keyed by root path."""
     from tools.skills_tool import _get_disabled_skill_names, skill_search_dirs, _skills_scan_signature
     try:
         roots, _active = skill_search_dirs()
-        return _skills_scan_signature([d for _tier, d in roots], _get_disabled_skill_names())
+        return _skills_scan_signature([d for _tier, d in roots], _get_disabled_skill_names(), root_rows)
     except OSError:
         logger.debug("Skill dir signature failed", exc_info=True)
         return None
