@@ -1,0 +1,121 @@
+--- a/review_independence.py
++++ b/review_independence.py
+@@ -3891,17 +3891,94 @@
+         return None
+     if builder_families(body) or declared_human_builder(body):
+         return None
+     return MISSING_BUILDER_WARNING
+ 
+ 
++def _recorded_families(db: str, task_id: str) -> set[str]:
++    """Families named by this card's own run records (``models_served``), no log lookup.
++
++    SHA-5771: a closing run now records what answered, so the gate can read the builder's
++    family straight off ``task_runs`` instead of walking the session log that
++    ``served_families_of`` needs (and that lived only on the worker's own host).
++    """
++    fams: set[str] = set()
++    try:
++        runs = _runs(db, task_id)
++    except Exception:
++        return fams
++    for run in runs:
++        raw = run["metadata"]
++        if not raw:
++            continue
++        try:
++            meta = json.loads(raw)
++        except (json.JSONDecodeError, TypeError):
++            continue
++        if not isinstance(meta, dict):
++            continue
++        for entry in meta.get("models_served") or []:
++            if not isinstance(entry, dict):
++                continue
++            fam = entry.get("family") or provider_family(
++                str(entry.get("model") or ""), str(entry.get("provider") or "")
++            )
++            if fam:
++                fams.add(str(fam).strip().lower())
++    return fams
++
++
++def _parent_builder_families(card: dict) -> set[str]:
++    """Families PROVEN by run records for a card that has no implementer run of its own.
++
++    A review card never holds the builder's run, so ``_own_implementer_families`` is empty
++    by construction. The builder's evidence lives on the card that was BUILT, which the
++    board already links two ways, both machine facts rather than prose: the parent edge,
++    and a ``BUILDER-CARD: t_<id>`` line. This reports what those records measured so the
++    claim warning can name the family instead of sending the operator into ``agent.log``
++    (SHA-5771). It supplies NO declaration: the verdict gate still wants the token, and a
++    citation may constrain a declaration but never stand in for one.
++    """
++    fams: set[str] = set()
++    try:
++        parents = _parent_ids(card["db"], card["id"])
++    except Exception:
++        parents = []
++    references = []
++    try:
++        references = builder_card_ids(card.get("body") or "")
++    except Exception:
++        references = []
++    for tid in list(parents) + list(references):
++        try:
++            referenced, _where = load_builder_card(tid)
++        except Exception:
++            referenced = None
++        if referenced:
++            try:
++                fams |= _own_implementer_families(referenced)
++            except Exception:
++                # A session-log lookup that cannot run (no log on this host) must not
++                # defeat the run record, which is the evidence the fix exists to use.
++                pass
++            fams |= _recorded_families(referenced["db"], referenced["id"])
++    return fams
++
++
+ def _print_claim_warning(argv: list[str]) -> int:
+     """--claim-warning CARD_ID. Exit 0 always: a warning must not refuse the claim.
+ 
+     With no card id, read {title, body, assignee} as JSON on stdin (fixture path).
+-    """
++
++    When the card body has no ``BUILDER:`` token but the card's parent / BUILDER-CARD run
++    records measured a builder family, the warning NAMES that family (SHA-5771): the
++    operator used to reconstruct it from ``agent.log`` by hand. The token is still
++    required -- the verdict gate parses the body, and a citation never supplies a
++    declaration -- so this rewrites the instruction, it does not silence the trap.
++    """
++    card = None
+     if len(argv) >= 3:
+         card = load_card(argv[2])
+         if not card:
+             print(f"card not found: {argv[2]}", file=sys.stderr)
+             return 2
+         title, body, assignee = card.get("title") or "", card.get("body") or "", card.get("assignee") or ""
+@@ -3912,12 +3989,22 @@
+             print(f"bad fixture json: {exc}", file=sys.stderr)
+             return 2
+         title = raw.get("title") or ""
+         body = raw.get("body") or ""
+         assignee = raw.get("assignee") or ""
+     warning = missing_builder_warning(title, body, assignee)
++    if warning and card is not None:
++        try:
++            measured = _parent_builder_families(card)
++        except Exception:
++            measured = set()
++        if measured:
++            warning = (
++                f"{warning} Run records already prove builder family(ies): "
++                f"{', '.join(sorted(measured))} — record that value, no other lookup needed."
++            )
+     if warning:
+         print(warning)
+     if len(argv) >= 3:
+         # DM-5: stdout is the channel a worker actually reads at claim time. Report only.
+         try:
+             for line in model_override_anomaly_lines(argv[2]):

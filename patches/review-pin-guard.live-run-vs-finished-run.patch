@@ -1,0 +1,57 @@
+--- a/review-pin-guard.py
++++ b/review-pin-guard.py
+@@ -210,12 +210,29 @@
+             if token.startswith("family="):
+                 fams.add(token.split("=", 1)[1].strip(" '"))
+     return fams
+ 
+ 
+ SERVED_LINE_RE = re.compile(r"model=(\S+)\s+provider=(\S+)")
++
++
++def reviewer_run_is_live(con: sqlite3.Connection, task_id: str, profile: str) -> bool:
++    """True when *profile*'s newest run on this card is still LIVE (not yet answered).
++
++    ``task_runs`` keeps ``status='running'`` with ``ended_at IS NULL`` until the run
++    reaches a terminal transition, and the served-model evidence is written at that
++    transition. So a live run with an empty column is a measurement IN PROGRESS; the same
++    empty column on a finished run is a defect in the record. Those two used to look
++    identical to this guard (SHA-5771 comment 1).
++    """
++    row = con.execute(
++        "select status, ended_at from task_runs where task_id=? and profile=? "
++        "order by id desc limit 1",
++        (task_id, profile),
++    ).fetchone()
++    return bool(row) and str(row[0] or "") == "running" and row[1] is None
+ 
+ 
+ def has_run(con: sqlite3.Connection, task_id: str, profile: str) -> bool:
+     """True when ``profile`` has a task_runs row on this card (i.e. it actually ran)."""
+     return con.execute(
+         "select count(*) from task_runs where task_id=? and profile=?", (task_id, profile)
+@@ -572,12 +589,24 @@
+                 if served is not None:
+                     provider, model = served[1], served[0]
+                     rev_family = served[2]
+                     serves = f"served `{provider}:{model}` in its running session"
+                     reviewer_source = "run"
+                 elif has_run(con, task_id, profile):
++                    # SHA-5771 comment 1: a run that is STILL LIVE has not answered yet, and
++                    # its evidence lands when it closes -- paging here reports a measurement
++                    # in progress as a defect. A FINISHED run with no evidence is the real
++                    # defect and still pages UNKNOWN-FAMILY.
++                    if reviewer_run_is_live(con, task_id, profile):
++                        skips["reviewer-run-pending"] = skips.get("reviewer-run-pending", 0) + 1
++                        if verbose:
++                            print(
++                                f"REVIEW-PIN-GUARD: {board}/{task_id} {profile} run is live and "
++                                "has not written served-model evidence yet — waiting"
++                            )
++                        continue
+                     rev_family = None
+                     reviewer_source = "run-no-evidence"
+             # ONE decision, one place (round 5). Everything above only RESOLVES the inputs; the
+             # pin/skip choice itself is decide_pin()'s return value, and the loop below never
+             # decides anything on its own -- it performs the action, prints the reason, counts it.
+             builders = builder_families(task_id) | run_families(con, task_id)

@@ -86,6 +86,15 @@ def result_model_fields(agent: Any) -> dict[str, Optional[str]]:
 # ``agent_init_session`` also exports as ``HERMES_SESSION_ID``, and the Kanban tools read
 # the worker's own session when they close the run. Bounded and fail-open: this is
 # evidence plumbing, never a reason to fail a request.
+#
+# WHAT COUNTS AS EVIDENCE (SHA-5771 AR): only what the vendor said -- the routing-proxy
+# header, else the response body's ``model``. The configured request is stored as
+# ``requested_model`` beside it and never as ``model``: recording ``agent.model`` as the
+# served model on a response that named nothing turns an unobserved upstream into a
+# fabricated observation, which is worse than an empty field because it silences the very
+# UNKNOWN-FAMILY warning the evidence exists to raise. An unobserved call is recorded
+# with ``model="unknown"`` and ``source="unobserved"`` so the gap is visible in the run
+# record instead of being absent from it.
 
 LEDGER_MAX_SESSIONS = 32
 LEDGER_MAX_MODELS = 16

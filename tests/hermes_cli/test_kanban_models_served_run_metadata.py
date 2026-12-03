@@ -207,3 +207,75 @@ def test_has_served_model_evidence_rejects_unknown_and_empty():
     assert kb.has_served_model_evidence({"models_served": [{"model": "unknown"}]}) is False
     assert kb.has_served_model_evidence({"models_served": ["deepseek"]}) is False
     assert kb.has_served_model_evidence({"models_served": [{"model": "grok-4.7"}]}) is True
+
+
+def test_unobserved_entry_keeps_the_alias_it_asked_for(kanban_home):
+    """A call whose upstream named nothing is kept, stamped missing, with the request."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="blind upstream", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        unobserved = [{
+            "model": "unknown", "provider": "unknown", "source": "unobserved",
+            "requested_model": "deepseek/deepseek-v4.1-flash-1017", "calls": 3,
+        }]
+        assert kb.complete_task(
+            conn, tid, summary="shipped",
+            metadata={"worker_session_id": "sess-cc-9", "models_served": unobserved},
+            force=True,
+        )
+        meta = _meta(_newest_run(conn, tid))
+        assert meta["models_served"][0]["requested_model"] == "deepseek/deepseek-v4.1-flash-1017"
+        assert meta["models_served"][0]["evidence"] == "missing"
+        assert kb.has_served_model_evidence(meta) is False
+        assert len(_events(conn, tid, "served_model_missing")) == 1
+    finally:
+        conn.close()
+
+
+def test_served_model_evidence_pending_while_the_run_is_live(kanban_home):
+    """A live run that has not answered yet is a WAIT, not a defect."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="still running", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        state, entries = kb.served_model_evidence(conn, tid)
+        assert state == kb.SERVED_EVIDENCE_PENDING
+        assert entries == []
+    finally:
+        conn.close()
+
+
+def test_served_model_evidence_missing_once_the_run_finished(kanban_home):
+    """The same empty column on a FINISHED run is a defect, and reads as one."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="finished blind", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.complete_task(
+            conn, tid, summary="shipped", metadata={"worker_session_id": "sess-cc-10"},
+            force=True,
+        )
+        state, entries = kb.served_model_evidence(conn, tid)
+        assert state == kb.SERVED_EVIDENCE_MISSING
+        assert entries[0]["evidence"] == "missing"
+        assert kb.served_model_evidence(conn, "t_does_not_exist")[0] == kb.SERVED_EVIDENCE_MISSING
+    finally:
+        conn.close()
+
+
+def test_served_model_evidence_is_recorded_with_the_gates_own_entries(kanban_home):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="answered", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.request_review(
+            conn, tid, summary="please review",
+            metadata={"worker_session_id": "sess-cc-11", "models_served": list(EVIDENCE)},
+            force=True,
+        )
+        state, entries = kb.served_model_evidence(conn, tid, profile="cc")
+        assert state == kb.SERVED_EVIDENCE_RECORDED
+        assert entries == EVIDENCE
+    finally:
+        conn.close()

@@ -156,11 +156,23 @@ def record_response_usage(
     agent.session_api_calls += 1
     # ...and remember WHO answered, so the run record can carry it (SHA-5771): the
     # terminal Kanban tool has no agent reference, only the session id.
+    #
+    # The served model is the vendor's OWN answer for THIS response: the routing-proxy
+    # header when one was sent, else the response body's ``model``. The configured request
+    # (``agent.model``) is NEVER promoted to served evidence -- it is the alias we asked
+    # for, and a reader that takes it for an observation makes review independence whatever
+    # the config says. A response that names nothing is recorded as ``unknown``.
+    requested_model = str(getattr(agent, "model", "") or "").strip()
+    header_model = str(getattr(agent, "last_served_model", "") or "").strip()
+    body_model = str(getattr(response, "model", "") or "").strip()
+    served_model = header_model or body_model
     record_served_model(
         getattr(agent, "session_id", None),
-        model=getattr(agent, "last_served_model", None) or getattr(agent, "model", None),
-        provider=getattr(agent, "provider", None),
-        requested_model=getattr(agent, "model", None),
+        model=served_model or "unknown",
+        provider=(str(getattr(agent, "provider", "") or "").strip() or "unknown")
+        if served_model else "unknown",
+        requested_model=requested_model,
+        source=("served-header" if header_model else "response-model") if served_model else "unobserved",
     )
     if not (hasattr(response, 'usage') and response.usage):
         if getattr(compressor, "awaiting_real_usage_after_compression", False):

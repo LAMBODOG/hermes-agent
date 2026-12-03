@@ -1895,12 +1895,69 @@ def served_model_metadata(metadata: Optional[dict], *, worker_run: bool) -> tupl
     ``served_model_missing`` event and a WARNING with the closing run id. Non-worker
     transitions (operator CLI completion, human review approval) are untouched — they
     never claimed to be a worker run, and marking them unknown would be a false report.
+
+    An ``unobserved`` entry the loop already wrote (``model="unknown"`` plus the alias it
+    asked for) is KEPT and stamped ``evidence="missing"``: it is the honest record of a
+    call whose upstream named nothing, and throwing it away would also throw away the only
+    statement of what was requested.
     """
     if not worker_run or has_served_model_evidence(metadata):
         return metadata, False
     out = dict(metadata or {})
-    out["models_served"] = [dict(SERVED_MODEL_UNKNOWN)]
+    observed = [
+        {**entry, "evidence": "missing"}
+        for entry in (out.get("models_served") or [])
+        if isinstance(entry, dict)
+    ]
+    out["models_served"] = observed or [dict(SERVED_MODEL_UNKNOWN)]
     return out, True
+
+
+SERVED_EVIDENCE_RECORDED = "recorded"
+SERVED_EVIDENCE_PENDING = "pending"
+SERVED_EVIDENCE_MISSING = "missing"
+
+
+def served_model_evidence(
+    conn: sqlite3.Connection, task_id: str, *, profile: Optional[str] = None,
+    run_id: Optional[int] = None,
+) -> tuple[str, list[dict]]:
+    """``(state, entries)`` for the run that answered ``task_id`` — the gate's own question.
+
+    ``state`` is what a review-independence reader must do about it:
+
+    * ``"recorded"`` — at least one non-``unknown`` model answered; ``entries`` is that run's
+      ``models_served`` list and independence can be decided.
+    * ``"pending"``  — the run is still LIVE (``status='running'``, ``ended_at IS NULL``) and
+      has not written evidence yet. A gate must WAIT and say nothing: the evidence lands when
+      the run closes, so paging here reports a measurement in progress as a defect.
+    * ``"missing"``  — the run is FINISHED and still cannot say what answered. That is a
+      defect in the record, not a transient, and a gate must report it.
+
+    Live-run-without-evidence and finished-run-without-evidence used to look identical to
+    every reader of this column; the difference is the whole point of the state.
+    """
+    sql = "SELECT id, status, ended_at, metadata FROM task_runs WHERE task_id = ?"
+    params: list[Any] = [task_id]
+    if profile is not None:
+        sql += " AND profile = ?"
+        params.append(profile)
+    if run_id is not None:
+        sql += " AND id = ?"
+        params.append(int(run_id))
+    sql += " ORDER BY id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(params)).fetchone()
+    if row is None:
+        return SERVED_EVIDENCE_MISSING, []
+    metadata = _json_dict(row["metadata"]) if "metadata" in row.keys() else None
+    entries = [
+        dict(entry) for entry in ((metadata or {}).get("models_served") or [])
+        if isinstance(entry, dict)
+    ]
+    if has_served_model_evidence(metadata):
+        return SERVED_EVIDENCE_RECORDED, entries
+    live = str(row["status"] or "") == "running" and row["ended_at"] is None
+    return (SERVED_EVIDENCE_PENDING if live else SERVED_EVIDENCE_MISSING), entries
 
 
 def _log_served_model_missing(task_id: str, run_id: Optional[int]) -> None:

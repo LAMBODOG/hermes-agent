@@ -105,4 +105,83 @@ def test_record_response_usage_writes_the_ledger():
     entries = sm.served_models_for_session("sess-loop")
     assert entries and entries[0]["model"] == "deepseek/deepseek-v4.1-flash"
     assert entries[0]["provider"] == "nous"
+    assert entries[0]["source"] == "served-header"
     assert agent.session_api_calls == 1
+
+
+def _loop_agent(**over):
+    import types
+
+    base = dict(
+        session_id="sess-probe",
+        model="configured/requested-alias",
+        provider="configured-provider",
+        api_mode="chat",
+        session_api_calls=0,
+        last_served_model=None,
+        context_compressor=types.SimpleNamespace(
+            awaiting_real_usage_after_compression=False,
+            note_usage_less_response=lambda: None,
+        ),
+    )
+    base.update(over)
+    return types.SimpleNamespace(**base)
+
+
+def test_the_configured_alias_is_never_recorded_as_served_evidence():
+    """AR finding: an unobserved upstream must read ``unknown``, not what we asked for.
+
+    Response body names ``actual/upstream-model`` and no proxy header was sent, so the
+    body is the only observation; the configured alias stays on ``requested_model``.
+    """
+    import types
+
+    from agent.turn_usage import record_response_usage
+
+    agent = _loop_agent()
+    response = types.SimpleNamespace(model="actual/upstream-model")
+    record_response_usage(
+        agent, response, messages=[], api_call_count=1, api_duration=0.5,
+        compression_attempts=0, max_compression_attempts=0,
+    )
+
+    entry = sm.served_models_for_session("sess-probe")[0]
+    assert entry["model"] == "actual/upstream-model"
+    assert entry["source"] == "response-model"
+    assert entry["requested_model"] == "configured/requested-alias"
+    assert entry["model"] != agent.model
+
+
+def test_a_response_that_names_nothing_is_recorded_as_unobserved():
+    """No header and no body model: record the gap, never the configured request."""
+    import types
+
+    from agent.turn_usage import record_response_usage
+
+    agent = _loop_agent()
+    record_response_usage(
+        agent, types.SimpleNamespace(), messages=[], api_call_count=1, api_duration=0.5,
+        compression_attempts=0, max_compression_attempts=0,
+    )
+
+    entry = sm.served_models_for_session("sess-probe")[0]
+    assert entry["model"] == "unknown"
+    assert entry["provider"] == "unknown"
+    assert entry["source"] == "unobserved"
+    assert entry["requested_model"] == "configured/requested-alias"
+
+
+def test_the_proxy_header_outranks_the_body_model():
+    import types
+
+    from agent.turn_usage import record_response_usage
+
+    agent = _loop_agent(last_served_model="proxy/deployment-7")
+    record_response_usage(
+        agent, types.SimpleNamespace(model="alias-in-body"), messages=[], api_call_count=1,
+        api_duration=0.5, compression_attempts=0, max_compression_attempts=0,
+    )
+
+    entry = sm.served_models_for_session("sess-probe")[0]
+    assert entry["model"] == "proxy/deployment-7"
+    assert entry["source"] == "served-header"
