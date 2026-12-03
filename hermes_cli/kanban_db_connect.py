@@ -910,6 +910,11 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Epoch seconds when the row last re-entered a dispatchable lane. Dispatch
+    # orders same-priority rows by oldest wait, so a reclaimed card queues
+    # behind cards already waiting instead of re-taking its slot (SHA-5735).
+    # NULL = legacy row; dispatch falls back to ``created_at``.
+    ("requeued_at", "requeued_at INTEGER"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

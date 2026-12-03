@@ -2095,11 +2095,18 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order.
+
+    ``priority`` still dominates, but ties break by OLDEST WAIT first
+    (``requeued_at``, re-stamped every time a row re-enters the lane), not by
+    ``created_at``. Ordering by creation time handed the slot back to whichever
+    card had leaked it (the oldest row), which is exactly how a card reclaimed
+    seconds ago outranked a review that had waited 45+ minutes (SHA-5735).
+    """
     return conn.execute(
         "SELECT id, assignee FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "ORDER BY priority DESC, COALESCE(requeued_at, created_at) ASC, id ASC"
     ).fetchall()
 
 
@@ -2208,16 +2215,22 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
+    # Cross-lane fairness (SHA-5735): the ready loop ran first and consumed the
+    # ENTIRE shared budget on static priority alone, so a card the dispatcher
+    # had just reclaimed beat a review that had waited 45+ min for the same
+    # slot. When spawnable review work exists, the review lane is served FIRST
+    # for one reserved slot, then ready, then whatever budget is left goes back
+    # to reviews. The reservation grants no extra capacity — both lanes draw
+    # from ``spawn_budget`` and MAX_PER_HOST / engine caps gate it unchanged.
+    review_first: Optional[int] = 0
+    if _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
     ):
-        ready_budget = max(spawn_budget - 1, 0)
+        if spawn_budget is None:
+            review_first = None  # uncapped tick: review work is served first
+        elif spawn_budget > 0:
+            review_first = 1 if ready_rows else spawn_budget
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2225,8 +2238,33 @@ def _dispatch_once_locked(
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
+    review_visited: set[str] = set()
+
+    def _serve_reviews(limit: Optional[int]) -> None:
+        nonlocal spawned
+        served = 0
+        for review_row in review_rows:
+            if limit is not None and served >= limit:
+                break
+            if spawn_budget is not None and spawned >= spawn_budget:
+                break
+            if review_row["id"] in review_visited:
+                continue
+            review_visited.add(review_row["id"])
+            if not review_row["assignee"]:
+                result.skipped_unassigned.append(review_row["id"])
+                continue
+            if _dispatch_lane_task(
+                conn, review_row, review_row["assignee"], result,
+                lane="review", **lane_kwargs,
+            ):
+                spawned += 1
+                served += 1
+
+    _serve_reviews(review_first)
+
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
+        if spawn_budget is not None and spawned >= spawn_budget:
             break
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -2237,17 +2275,9 @@ def _dispatch_once_locked(
             spawned += 1
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
-    for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        if not row["assignee"]:
-            result.skipped_unassigned.append(row["id"])
-            continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-            spawned += 1
+    # (→ ready/todo). Review spawns share max_spawn with ready tasks: this
+    # sweeps up budget the ready lane could not use.
+    _serve_reviews(None)
     return result
 
 
