@@ -1,12 +1,69 @@
 --- a/review_independence.py
 +++ b/review_independence.py
-@@ -3891,17 +3891,94 @@
+@@ -2470,12 +2470,22 @@
+     card = _card if _card is not None else load_card(task_id)
+     if not card:
+         return set()
+     measured = _own_implementer_families(card)
+     if measured:
+         return measured
++    # SHA-5771: the card that was BUILT carries the run record naming what answered, and
++    # the board already links the two (parent edge or a BUILDER-CARD: line). That record is
++    # machine evidence, not prose -- unlike a citation it does not merely constrain a
++    # declaration, it IS one -- so a verdict card linked to a measured builder is closable
++    # without a hand-typed BUILDER: token. This reads only records written by the agent
++    # loop; a card with no such link still measures nothing.
++    if _is_verdict_card(card):
++        recorded = _parent_builder_families(card)
++        if recorded:
++            return recorded
+     body = card["body"]
+     if not _is_verdict_card(card) or declaration_fault(body) is not None:
+         return set()
+     declared = declared_builder_families(body)
+     if not declared or not _has_citation(body):
+         return set()
+@@ -3871,37 +3881,127 @@
+     "REVIEW-INDEPENDENCE: card body has no BUILDER: <family> token. "
+     "The verdict gate parses tasks.body only and will refuse to record this review. "
+     "Record the builder family on the card before reviewing, or the review deadlocks the merge."
+ )
+ 
+ 
+-def missing_builder_warning(title: str, body: str, assignee: str = "") -> str | None:
++def missing_builder_warning(title: str, body: str, assignee: str = "",
++                            card: dict | None = None) -> str | None:
+     """Claim-time trap. A reviewer card with no BUILDER token cannot record a verdict.
+ 
+     Returns the warning text, or None when the card is not a review card or the
+     token is present. Fired before any review work, not after it.
+ 
+     Fires for a reviewer-OWNED card (assignee is a reviewer profile) as well as for an
+     AR-shaped title, because the gate itself gates on either (is_review_title OR the
+     serving profile is the card's reviewer) and the trap is identical. An earlier
+     assignee-is-not-a-reviewer veto silently skipped a reviewer-owned card whose title
+     was not AR-shaped. This only injects text: it never refuses a claim.
++
++    ``card`` (the load_card dict) is new in SHA-5771: when the RUN RECORDS of the card's
++    parent / ``BUILDER-CARD:`` reference already name the served family, there is nothing
++    for the operator to hand-type, so the trap stays quiet — the same machine record the
++    verdict gate now accepts (``implementer_families``). Silence here and refusal there
++    would be a deadlock with no warning; both read one predicate.
+     """
+     reviewer_owned = (assignee or "").strip().lower() in _REVIEWER_PROFILES
+     if not reviewer_owned and not is_review_title(title):
          return None
      if builder_families(body) or declared_human_builder(body):
          return None
++    if card is not None:
++        try:
++            if _parent_builder_families(card):
++                return None
++        except Exception:
++            pass
      return MISSING_BUILDER_WARNING
- 
- 
++
++
 +def _recorded_families(db: str, task_id: str) -> set[str]:
 +    """Families named by this card's own run records (``models_served``), no log lookup.
 +
@@ -75,8 +132,8 @@
 +                pass
 +            fams |= _recorded_families(referenced["db"], referenced["id"])
 +    return fams
-+
-+
+ 
+ 
  def _print_claim_warning(argv: list[str]) -> int:
      """--claim-warning CARD_ID. Exit 0 always: a warning must not refuse the claim.
  
@@ -84,10 +141,10 @@
 -    """
 +
 +    When the card body has no ``BUILDER:`` token but the card's parent / BUILDER-CARD run
-+    records measured a builder family, the warning NAMES that family (SHA-5771): the
-+    operator used to reconstruct it from ``agent.log`` by hand. The token is still
-+    required -- the verdict gate parses the body, and a citation never supplies a
-+    declaration -- so this rewrites the instruction, it does not silence the trap.
++    records measured a builder family, the trap stays QUIET (SHA-5771): the operator used
++    to reconstruct that family from ``agent.log`` and hand-type it, and the verdict gate
++    now accepts the same machine record (``implementer_families``). Both sides read one
++    predicate, so silence here cannot deadlock the verdict there.
 +    """
 +    card = None
      if len(argv) >= 3:
@@ -96,23 +153,15 @@
              print(f"card not found: {argv[2]}", file=sys.stderr)
              return 2
          title, body, assignee = card.get("title") or "", card.get("body") or "", card.get("assignee") or ""
-@@ -3912,12 +3989,22 @@
+@@ -3911,13 +4011,13 @@
+         except json.JSONDecodeError as exc:
              print(f"bad fixture json: {exc}", file=sys.stderr)
              return 2
          title = raw.get("title") or ""
          body = raw.get("body") or ""
          assignee = raw.get("assignee") or ""
-     warning = missing_builder_warning(title, body, assignee)
-+    if warning and card is not None:
-+        try:
-+            measured = _parent_builder_families(card)
-+        except Exception:
-+            measured = set()
-+        if measured:
-+            warning = (
-+                f"{warning} Run records already prove builder family(ies): "
-+                f"{', '.join(sorted(measured))} — record that value, no other lookup needed."
-+            )
+-    warning = missing_builder_warning(title, body, assignee)
++    warning = missing_builder_warning(title, body, assignee, card=card)
      if warning:
          print(warning)
      if len(argv) >= 3:

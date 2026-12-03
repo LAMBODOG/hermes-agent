@@ -7,14 +7,15 @@ of an unreproducible "the gate is not installed" note.
 Apply from the scripts directory, on a host that has the pristine files:
 
     cd ~/.hermes/scripts
-    git apply -p1 --check /path/to/patches/review-pin-guard.live-run-vs-finished-run.patch
-    git apply -p1        /path/to/patches/review-pin-guard.live-run-vs-finished-run.patch
-    git apply -p1 --check /path/to/patches/review_independence.run-record-builder-family.patch
-    git apply -p1        /path/to/patches/review_independence.run-record-builder-family.patch
+    patch -p1 --dry-run < /path/to/patches/review-pin-guard.live-run-vs-finished-run.patch
+    patch -p1 < /path/to/patches/review-pin-guard.live-run-vs-finished-run.patch
+    patch -p1 --dry-run < /path/to/patches/review_independence.run-record-builder-family.patch
+    patch -p1 < /path/to/patches/review_independence.run-record-builder-family.patch
 
 Both were generated from the installed files that produced the 2026-12-02 pages
 (`review-pin-guard.py` 35122 B, `review_independence.py` 187878 B) and were exercised
-against a scratch board — see "Reproduction" below.
+against a scratch board — see "Reproduction" below. `patch -p1 --dry-run` was run against
+the live scripts on the review host for both files.
 
 ## `review-pin-guard.live-run-vs-finished-run.patch`
 
@@ -31,28 +32,38 @@ paged the operator forever and a verdict with no evidence looked identical.
 
 ## `review_independence.run-record-builder-family.patch`
 
-The claim warning no longer sends the operator into ``agent.log``. When the card body has
-no ``BUILDER:`` token but the run records of the card's parent (or a ``BUILDER-CARD:``
-reference) name a served family, the warning names that family:
+The claim trap stops asking for a value the run record already holds. When a review card's
+body has no ``BUILDER:`` token but the run records of its parent (or of a
+``BUILDER-CARD:`` reference) name the served family, ``--claim-warning`` is silent:
 
-    REVIEW-INDEPENDENCE: card body has no BUILDER: <family> token. ... Run records already
-    prove builder family(ies): deepseek — record that value, no other lookup needed.
+* ``_recorded_families(db, task_id)`` reads ``models_served`` off the referenced card's own
+  runs and maps each entry through ``provider_family``; an explicit ``family`` field wins,
+  and ``unknown`` is never a family.
+* ``_parent_builder_families(card)`` unions that with ``_own_implementer_families``, which
+  is log-based and may be unreadable on a reviewer's host — a missing log must not defeat
+  the record.
+* ``missing_builder_warning(..., card=card)`` and ``implementer_families()`` read the SAME
+  predicate. That pairing is the point: silencing the claim warning while the verdict gate
+  still refused the body would be a deadlock with no warning anywhere.
 
-It does **not** silence the token trap, and that is deliberate: the verdict gate parses
-``tasks.body``, and a citation may constrain a declaration but never stand in for one. The
-hand-work the issue measured was reconstructing the family from ``agent.log``; that lookup
-is what this removes.
+A card with no parent link, no ``BUILDER-CARD:`` line and no recorded run keeps the old
+warning — fail closed, as before.
 
 ## Reproduction
 
-Build a scratch board with the three record states and run both gates against it with
-``HOME``/``RI_BOARD_DBS`` pointed at the fixture (never the live board):
+Build a scratch board with the record states and run both gates against it with
+``HOME``/``RI_BOARD_DBS`` pointed at the fixture (never the live board). The three builders
+are committed here so the states are reproducible on any host:
 
-    python3 -B .proof/fixture_make.py     # live / finished / recorded cards
-    python3 -B .proof/fixture_extra.py    # parent-linked review cards for the claim warning
-    HOME=$PWD/.proof/fixture python3 review-pin-guard.py --verbose --dry-run
-    RI_BOARD_DBS=$PWD/.proof/fixture/.hermes/kanban.db python3 review_independence.py \
-        --claim-warning <review-card-id>
+    PYTHONPATH=. python3 -B patches/proof/fixture_make.py     # live / finished / recorded
+    PYTHONPATH=. python3 -B patches/proof/fixture_extra.py    # parent-linked review cards
+    PYTHONPATH=. python3 -B patches/proof/fixture_control.py  # control: no links, no records
+    cp -R ~/.hermes/scripts /tmp/sha5771-scripts && cd /tmp/sha5771-scripts
+    patch -p1 < /path/to/patches/review-pin-guard.live-run-vs-finished-run.patch
+    patch -p1 < /path/to/patches/review_independence.run-record-builder-family.patch
+    HOME=</path>/patches/proof/fixture python3 review-pin-guard.py --verbose --dry-run
+    RI_BOARD_DBS=</path>/patches/proof/fixture/.hermes/kanban.db \
+        python3 review_independence.py --claim-warning <review-card-id>
 
 Measured on 2026-12-02 with the patched pair:
 
@@ -61,5 +72,7 @@ Measured on 2026-12-02 with the patched pair:
 | live reviewer run, no evidence | ``UNKNOWN-FAMILY … ran with no served model/provider evidence`` | ``… run is live and has not written served-model evidence yet — waiting`` |
 | finished reviewer run, no evidence | ``UNKNOWN-FAMILY …`` | ``UNKNOWN-FAMILY …`` (unchanged — this is the defect) |
 | builder run recorded ``deepseek``/``nous`` | skip (independent) | skip (independent), no page |
-| review card, token absent, parent run proves ``deepseek`` | token warning, no family named | token warning **plus** ``Run records already prove builder family(ies): deepseek`` |
+| review card, no token, parent run proves ``deepseek`` | token warning | **silent, exit 0** |
+| review card, no token, parent run proves ``deepseek``, guard view | builder family UNKNOWN | ``skip: reviewer family xai is independent of builder family ['deepseek']`` |
 | review card with ``BUILDER: deepseek`` | silent, exit 0 | silent, exit 0 |
+| review card, no token, no links, no records | token warning | token warning (fail closed) |
