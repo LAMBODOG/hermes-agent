@@ -279,3 +279,62 @@ def test_served_model_evidence_is_recorded_with_the_gates_own_entries(kanban_hom
         assert entries == EVIDENCE
     finally:
         conn.close()
+
+
+def test_unknown_completion_carries_its_provenance(kanban_home):
+    """A run with no measurement says WHICH kind of nothing it has (SHA-5771 AR finding 4)."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="nothing measured", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.complete_task(
+            conn, tid, summary="shipped", metadata={"worker_session_id": "sess-cc-12"},
+            force=True,
+        )
+        meta = _meta(_newest_run(conn, tid))
+        assert meta["served_source"] == kb.SERVED_SOURCE_UNKNOWN
+        assert meta["served_verified"] is False
+        assert "served_at" in meta
+        mirror = meta[kb.SERVED_MODEL_EVIDENCE_KEY]
+        assert mirror["source"] == kb.SERVED_SOURCE_UNKNOWN
+        assert mirror["entries"] == [dict(kb.SERVED_MODEL_UNKNOWN)]
+    finally:
+        conn.close()
+
+
+def test_evidence_survives_a_recorder_quarantine(kanban_home):
+    """The host recorder may empty ``models_served``; the durable mirror still answers.
+
+    record-served-engine.py owns the primary column: a value it cannot corroborate from
+    agent.log is demoted to ``models_served_claim`` and the column is emptied. The writer's
+    mirror is not one of its keys, so the gate must still be able to decide.
+    """
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="quarantined", assignee="cc")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.request_review(
+            conn, tid, summary="please review",
+            metadata={"worker_session_id": "sess-cc-13", "models_served": list(EVIDENCE)},
+            force=True,
+        )
+        # What the recorder leaves behind when agent.log cannot corroborate the value.
+        conn.execute(
+            "UPDATE task_runs SET metadata = ? WHERE task_id = ?",
+            (json.dumps({
+                "worker_session_id": "sess-cc-13",
+                "models_served_claim": list(EVIDENCE),
+                "served_source": "unverified:pre-existing",
+                "served_verified": False,
+                "served_model_evidence": {
+                    "source": "agent-loop", "verified": True, "entries": list(EVIDENCE),
+                },
+            }), tid),
+        )
+        conn.commit()
+        state, entries = kb.served_model_evidence(conn, tid, profile="cc")
+        assert state == kb.SERVED_EVIDENCE_RECORDED
+        assert entries == EVIDENCE
+    finally:
+        conn.close()
+

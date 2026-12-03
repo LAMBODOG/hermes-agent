@@ -1,0 +1,185 @@
+--- a/review-pin-guard.py
++++ b/review-pin-guard.py
+@@ -170,6 +170,40 @@
+     return set()
+ 
+ 
++SERVED_MODEL_EVIDENCE_KEY = "served_model_evidence"
++
++
++def _served_entries(data: dict) -> list[dict]:
++    """Entries that state what answered: ``models_served``, else the writer's durable mirror.
++
++    The host recorder (``record-served-engine.py``) owns ``models_served`` and empties the column
++    when agent.log cannot corroborate the value; the same writer also mirrors its entries under
++    ``served_model_evidence``, which is not one of the recorder's keys, so the machine record
++    survives that pass (SHA-5771 AR finding 4).
++    """
++    entries = [e for e in (data.get("models_served") or []) if isinstance(e, dict)]
++    if entries:
++        return entries
++    mirror = data.get(SERVED_MODEL_EVIDENCE_KEY)
++    if isinstance(mirror, dict):
++        return [e for e in (mirror.get("entries") or []) if isinstance(e, dict)]
++    return []
++
++
++def _recorder_wrote(data: dict) -> bool:
++    """True when this row's provenance says the HOST RECORDER wrote it.
++
++    ``served_families`` and the legacy ``family=`` token are recorder output on older runs, but
++    task_runs.metadata is worker-writable: with no provenance a worker can type either key and
++    name its own builder family, which made the whole evidence channel forgeable one key over
++    from ``models_served`` (SHA-5771 AR finding 5). Provenance is the discriminator here exactly
++    as it is for ``models_served`` -- and the writer now strips both keys from anything a caller
++    supplies, so a row cannot grant itself recorder provenance either.
++    """
++    source = str(data.get("served_source") or "").strip().lower()
++    return source.startswith(("agent.log:", "unverified:", "recorder"))
++
++
+ def run_families(con: sqlite3.Connection, task_id: str) -> set[str]:
+     """Families that BUILT this card, from the worker runs' recorded metadata.
+ 
+@@ -179,11 +213,13 @@
+ 
+     The column is read the SAME way run_served_family() reads it, because two readers of one column
+     must agree (AR run 168, F1): `metadata.models_served[].family` (falling back to that entry's
+-    model+provider through pin_family) and `metadata.served_families`. The legacy whitespace
+-    `family=<f>` token scan is kept for older run records that stored it that way.
++    model+provider through pin_family), else the writer's durable mirror
++    (`served_model_evidence`). `metadata.served_families` and the legacy whitespace `family=<f>` token are read ONLY on a row
++    the host recorder stamped: on any other row they are a claim one key over from the column this
++    guard is supposed to trust (SHA-5771 AR finding 5).
+     """
+     fams: set[str] = set()
+-    for profile, meta, summary in con.execute(
++    for profile, meta, _summary in con.execute(
+         "select coalesce(profile,''), coalesce(metadata,''), coalesce(summary,'') "
+         "from task_runs where task_id=?",
+         (task_id,),
+@@ -195,26 +231,41 @@
+         except ValueError:
+             data = None
+         if isinstance(data, dict):
+-            for entry in data.get("models_served") or []:
+-                if not isinstance(entry, dict):
+-                    continue
++            for entry in _served_entries(data):
+                 fam = entry.get("family") or pin_family(
+                     entry.get("model") or "", entry.get("provider") or "")
+                 if fam:
+-                    fams.add(fam)
+-            for name in data.get("served_families") or []:
+-                if name:
+-                    fams.add(name)
+-        blob = f"{meta} {summary}"
+-        for token in blob.replace('"', " ").replace(",", " ").split():
+-            if token.startswith("family="):
+-                fams.add(token.split("=", 1)[1].strip(" '"))
++                    fams.add(str(fam).strip().lower())
++            if _recorder_wrote(data):
++                for name in data.get("served_families") or []:
++                    if name:
++                        fams.add(str(name).strip().lower())
++                for token in (meta or "").replace('"', " ").replace(",", " ").split():
++                    if token.startswith("family="):
++                        fams.add(token.split("=", 1)[1].strip(" '").lower())
+     return fams
+ 
+ 
+ SERVED_LINE_RE = re.compile(r"model=(\S+)\s+provider=(\S+)")
+ 
+ 
++def reviewer_run_is_live(con: sqlite3.Connection, task_id: str, profile: str) -> bool:
++    """True when *profile*'s newest run on this card is still LIVE (not yet answered).
++
++    ``task_runs`` keeps ``status='running'`` with ``ended_at IS NULL`` until the run
++    reaches a terminal transition, and the served-model evidence is written at that
++    transition. So a live run with an empty column is a measurement IN PROGRESS; the same
++    empty column on a finished run is a defect in the record. Those two used to look
++    identical to this guard (SHA-5771 comment 1).
++    """
++    row = con.execute(
++        "select status, ended_at from task_runs where task_id=? and profile=? "
++        "order by id desc limit 1",
++        (task_id, profile),
++    ).fetchone()
++    return bool(row) and str(row[0] or "") == "running" and row[1] is None
++
++
+ def has_run(con: sqlite3.Connection, task_id: str, profile: str) -> bool:
+     """True when ``profile`` has a task_runs row on this card (i.e. it actually ran)."""
+     return con.execute(
+@@ -227,14 +278,19 @@
+ ) -> tuple[str, str, str, str] | None:
+     """(model, provider, family, source) the given profile's run on this card ACTUALLY served.
+ 
+-    This is the run's own authenticated evidence (t_f139a903, operator scope note 10:20), which is
++    This is the run's own machine evidence (t_f139a903, operator scope note 10:20), which is
+     deliberately NOT the assignee profile's current default and NOT the builder's family: for an
+     unpinned running card those can differ (the profile default moved after the run started). Read,
+     newest run first: `metadata.models_served` entries (explicit `family`, else the model+provider
+-    through pin_family), then `metadata.served_families`, then a `served model=<m> provider=<p>`
+-    line in the run summary. Never guesses -- None when no run record proves a family.
++    through pin_family), else the writer's durable mirror, else -- only on a row the host recorder
++    stamped -- `metadata.served_families` and the legacy `family=` token. Never guesses -- None when
++    no run record proves a family.
++
++    A `served model=<m> provider=<p>` line in the run SUMMARY is no longer accepted: the summary is
++    worker text, so it let a run name its own engine and skip an independence check (SHA-5771 AR
++    finding 5).
+     """
+-    for meta, summary in con.execute(
++    for meta, _summary in con.execute(
+         "select coalesce(metadata,''), coalesce(summary,'') from task_runs "
+         "where task_id=? and profile=? order by id desc",
+         (task_id, profile),
+@@ -245,23 +301,16 @@
+         except ValueError:
+             data = None
+         if isinstance(data, dict):
+-            for entry in data.get("models_served") or []:
+-                if not isinstance(entry, dict):
+-                    continue
++            for entry in _served_entries(data):
+                 model = entry.get("model") or model
+                 provider = entry.get("provider") or provider
+                 fam = entry.get("family") or pin_family(model or "", provider or "")
+                 if fam:
+                     return model, provider, fam, "run metadata models_served"
+-            for name in data.get("served_families") or []:
+-                if name:
+-                    return model, provider, name, "run metadata served_families"
+-        match = SERVED_LINE_RE.search(summary or "")
+-        if match:
+-            model, provider = match.group(1), match.group(2)
+-            fam = pin_family(model, provider)
+-            if fam:
+-                return model, provider, fam, "run summary served line"
++            if _recorder_wrote(data):
++                for name in data.get("served_families") or []:
++                    if name:
++                        return model, provider, name, "run metadata served_families"
+     return None
+ 
+ 
+@@ -575,6 +624,18 @@
+                     serves = f"served `{provider}:{model}` in its running session"
+                     reviewer_source = "run"
+                 elif has_run(con, task_id, profile):
++                    # SHA-5771 comment 1: a run that is STILL LIVE has not answered yet, and
++                    # its evidence lands when it closes -- paging here reports a measurement
++                    # in progress as a defect. A FINISHED run with no evidence is the real
++                    # defect and still pages UNKNOWN-FAMILY.
++                    if reviewer_run_is_live(con, task_id, profile):
++                        skips["reviewer-run-pending"] = skips.get("reviewer-run-pending", 0) + 1
++                        if verbose:
++                            print(
++                                f"REVIEW-PIN-GUARD: {board}/{task_id} {profile} run is live and "
++                                "has not written served-model evidence yet — waiting"
++                            )
++                        continue
+                     rev_family = None
+                     reviewer_source = "run-no-evidence"
+             # ONE decision, one place (round 5). Everything above only RESOLVES the inputs; the

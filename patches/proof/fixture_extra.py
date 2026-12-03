@@ -8,17 +8,23 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
 FIXTURE = Path(__file__).resolve().parent / "fixture"
 HERMES = FIXTURE / ".hermes"
+REPO = Path(__file__).resolve().parents[2]
 os.environ["HOME"] = str(FIXTURE)
 os.environ["HERMES_HOME"] = str(HERMES)
 os.environ["HERMES_KANBAN_DB"] = str(HERMES / "kanban.db")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 
+from agent import served_model as sm  # noqa: E402
 from hermes_cli import kanban_db as kb  # noqa: E402
 from hermes_cli import kanban_db_connect as kbc  # noqa: E402
+from tools import kanban_tools as kt  # noqa: E402
 
 conn = kbc.connect()
 NOW = int(time.time())
@@ -31,23 +37,17 @@ def run_sql(sql, params):
 
 builder = kb.create_task(conn, title="build the served-model ledger", assignee="cc",
                          body="implementation card")
-run_sql(
-    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, summary, metadata) "
-    "VALUES (?,?,?,?,?,?,?,?)",
-    (
-        builder, "cc", "done", NOW - 900, NOW - 300, "review_requested", "",
-        json.dumps({
-            "worker_session_id": "sess-cc-5771b",
-            "models_served": [{
-                "model": "deepseek/deepseek-v4.1-flash",
-                "provider": "nous",
-                "source": "response-model",
-                "calls": 6,
-            }],
-        }),
-    ),
-)
-run_sql("UPDATE tasks SET status='review' WHERE id=?", (builder,))
+# Written by the production writer, not planted: this card is the fixture's POSITIVE case, so a
+# deleted stamp must break it (SHA-5771 AR finding 6).
+assert kb.claim_task(conn, builder) is not None
+os.environ["HERMES_SESSION_ID"] = "sess-cc-5771b"
+os.environ["HERMES_KANBAN_TASK"] = builder
+os.environ["HERMES_KANBAN_RUN_ID"] = str(kb._current_run_id(conn, builder))
+sm.record_served_model("sess-cc-5771b", model="deepseek/deepseek-v4.1-flash", provider="nous",
+                       source="response-model")
+kt._handle_request_review({"summary": "implemented the served-model ledger"})
+for _k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+    os.environ.pop(_k, None)
 
 child = kb.create_task(conn, title="AR review: SERVED-MODEL RUN RECORD PROOF",
                        assignee="redcell", body="review the artifact", parents=[builder])

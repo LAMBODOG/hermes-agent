@@ -17,7 +17,11 @@ from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
-from agent.served_model import served_models_for_session
+from agent.served_model import (
+    SERVED_MODEL_EVIDENCE_KEY,
+    served_evidence_fields,
+    served_models_for_session,
+)
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -241,6 +245,23 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
+# task_runs.metadata is worker-writable, so these keys belong to the WRITER, never the
+# caller: a run cannot attest its own served engine (models_served, served_families, the
+# durable mirror) or its own provenance (served_source / served_verified / served_at) any
+# more than it can attest its own role (SHA-5761). served_families is the sibling of
+# models_served and review-pin-guard.run_families reads it as an authoritative family list,
+# so leaving it strippable left the whole evidence channel forgeable one key over
+# (SHA-5771 AR finding 5). The recorder's claim/derived keys are dropped too: a
+# caller-written ``served_source`` would make the recorder treat a forged value as its own
+# earlier output, and ``models_served_claim`` would let it mint a claim no worker made.
+_WRITER_OWNED_METADATA_KEYS = frozenset({
+    "models_served", "models_served_claim",
+    "served_families", "served_families_claim",
+    "served_source", "served_verified", "served_at",
+    SERVED_MODEL_EVIDENCE_KEY, "session_id_claim",
+})
+
+
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
     """Add trusted worker evidence for this worker's own task.
 
@@ -250,15 +271,22 @@ def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Op
     only the session id. A ``models_served`` value supplied in the tool call is DISCARDED:
     a run cannot attest its own served engine any more than it can attest its own role,
     or review independence is whatever the reviewer types (SHA-5771).
+
+    The stamped evidence also carries its provenance (``served_source="agent-loop"``,
+    ``served_verified``) and a durable mirror under ``served_model_evidence``, because the
+    host recorder owns ``models_served`` and quarantines any value it cannot corroborate
+    from agent.log — without provenance the machine record is deleted within 30 minutes
+    (SHA-5771 AR finding 4).
     """
     session_id = _own_task_env(task_id, "HERMES_SESSION_ID")
-    out = {k: v for k, v in (metadata or {}).items() if k != "models_served"}
+    out = {k: v for k, v in (metadata or {}).items() if k not in _WRITER_OWNED_METADATA_KEYS}
     if not session_id:
         return out if metadata is not None else metadata
     out["worker_session_id"] = session_id
     served = served_models_for_session(session_id)
     if served:
         out["models_served"] = served
+        out.update(served_evidence_fields(served, session_id=session_id))
     return out
 
 

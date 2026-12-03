@@ -31,6 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
+from agent.served_model import SERVED_MODEL_EVIDENCE_KEY
 from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -1878,6 +1879,31 @@ def _json_or_null(obj: Any) -> Optional[str]:
 # gate then pages UNKNOWN-FAMILY forever instead of reporting a missing measurement.
 
 SERVED_MODEL_UNKNOWN = {"model": "unknown", "provider": "unknown", "evidence": "missing"}
+# Provenance for a run that closed with no measurement at all: the writer says so outright
+# instead of leaving an empty column a reader must interpret (SHA-5771 AR finding 4).
+SERVED_SOURCE_UNKNOWN = "unknown"
+
+
+def _served_entries(metadata: Optional[dict]) -> list[dict]:
+    """The entries that state what answered: the primary column, else the writer's mirror.
+
+    The host recorder owns ``models_served``: a value it cannot corroborate from the profile's
+    agent.log is quarantined to ``models_served_claim`` and the column is emptied. The same
+    writer also records its entries under ``served_model_evidence``, which is not one of the
+    recorder's keys, so the machine record survives that pass — without it, evidence the loop
+    really measured reads as "never written" minutes after the run closes.
+    """
+    if not isinstance(metadata, dict):
+        return []
+    primary = [
+        dict(entry) for entry in (metadata.get("models_served") or []) if isinstance(entry, dict)
+    ]
+    if primary:
+        return primary
+    mirror = metadata.get(SERVED_MODEL_EVIDENCE_KEY)
+    if isinstance(mirror, dict):
+        return [dict(entry) for entry in (mirror.get("entries") or []) if isinstance(entry, dict)]
+    return []
 
 
 def has_served_model_evidence(metadata: Optional[dict]) -> bool:
@@ -1907,15 +1933,41 @@ def served_model_metadata(metadata: Optional[dict], *, worker_run: bool) -> tupl
     call whose upstream named nothing, and throwing it away would also throw away the only
     statement of what was requested.
     """
-    if not worker_run or has_served_model_evidence(metadata):
+    if not worker_run:
         return metadata, False
-    out = dict(metadata or {})
-    observed = [
-        {**entry, "evidence": "missing"}
-        for entry in (out.get("models_served") or [])
+    primary = [
+        dict(entry) for entry in ((metadata or {}).get("models_served") or [])
         if isinstance(entry, dict)
     ]
-    out["models_served"] = observed or [dict(SERVED_MODEL_UNKNOWN)]
+    if has_served_model_evidence({"models_served": primary}):
+        # A real measurement: the writer's own stamp (provenance, mirror) is already beside it.
+        return metadata, False
+    if not primary:
+        mirror = (metadata or {}).get(SERVED_MODEL_EVIDENCE_KEY)
+        if isinstance(mirror, dict) and mirror.get("entries"):
+            # Only the durable mirror survived (the host recorder emptied the primary column
+            # because agent.log could not corroborate it). It is the writer's record; nothing
+            # is re-derived here. A completion transition runs before that sweep in practice,
+            # so this branch is the reader's shape, not the writer's.
+            return metadata, False
+    out = dict(metadata or {})
+    # An ``unobserved`` entry the loop already wrote is KEPT and stamped ``evidence="missing"``:
+    # it is the honest record of a call whose upstream named nothing.
+    entries = [{**entry, "evidence": "missing"} for entry in primary] or [dict(SERVED_MODEL_UNKNOWN)]
+    out["models_served"] = entries
+    if not isinstance(out.get(SERVED_MODEL_EVIDENCE_KEY), dict):
+        # Say WHY the column has no measurement, in the same provenance vocabulary the writer
+        # uses for a recorded run. An empty column is indistinguishable from "never written" to
+        # every reader, and the host recorder treats an unstamped value as a worker claim
+        # (SHA-5771 AR). A writer record already carries its own provenance -- keep it.
+        out["served_source"] = SERVED_SOURCE_UNKNOWN
+        out["served_verified"] = False
+        out["served_at"] = int(time.time())
+        out[SERVED_MODEL_EVIDENCE_KEY] = {
+            "source": SERVED_SOURCE_UNKNOWN,
+            "verified": False,
+            "entries": [dict(entry) for entry in entries],
+        }
     return out, True
 
 
@@ -1956,11 +2008,8 @@ def served_model_evidence(
     if row is None:
         return SERVED_EVIDENCE_MISSING, []
     metadata = _json_dict(row["metadata"]) if "metadata" in row.keys() else None
-    entries = [
-        dict(entry) for entry in ((metadata or {}).get("models_served") or [])
-        if isinstance(entry, dict)
-    ]
-    if has_served_model_evidence(metadata):
+    entries = _served_entries(metadata)
+    if has_served_model_evidence({"models_served": entries}):
         return SERVED_EVIDENCE_RECORDED, entries
     live = str(row["status"] or "") == "running" and row["ended_at"] is None
     return (SERVED_EVIDENCE_PENDING if live else SERVED_EVIDENCE_MISSING), entries

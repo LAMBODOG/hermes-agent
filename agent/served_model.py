@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -160,3 +161,71 @@ def _reset_ledger_for_tests() -> None:
     """Test hook: drop every session's ledger."""
     with _LEDGER_LOCK:
         _LEDGER.clear()
+
+
+# --- Provenance stamp + durable mirror (SHA-5771 AR) --------------------------
+#
+# ``models_served`` is evidence only if a reader can tell WHO wrote it. task_runs.metadata
+# is worker-writable, so a value a worker typed is a CLAIM; the value the loop derived from
+# the responses it received is a RECORD. The writer therefore stamps provenance beside the
+# entries and mirrors them under a key the host recorder does not own:
+#
+#   served_source           "agent-loop"   written only by this loop's own ledger path
+#   served_verified         true|false     every entry names a model the VENDOR reported for
+#                                          that response (routing header or response body) --
+#                                          NOT a claim about agent.log corroboration, which the
+#                                          host recorder re-derives and re-stamps itself
+#   served_at               <epoch>
+#   served_model_evidence   {"source", "verified", "session_id", "entries"}
+#
+# The mirror is what keeps the evidence alive. The host recorder
+# (``~/.hermes/scripts/record-served-engine.py``) owns ``models_served``: any value it cannot
+# corroborate from the profile's agent.log is quarantined to ``models_served_claim`` and the
+# primary column is emptied -- 66 of 250 live rows sat in that state on 2026-12-02, and the
+# sweep runs every 30 minutes, so a freshly completed run is inside its window. The mirror is
+# not one of the recorder's keys, so the machine record survives that pass and the gate
+# patches read it as the fallback. Both the primary and the mirror are stripped from anything
+# a caller passes into ``kanban_complete`` (tools/kanban_tools._stamp_worker_session_metadata):
+# a run cannot attest its own served engine any more than it can attest its own role.
+
+SERVED_MODEL_EVIDENCE_KEY = "served_model_evidence"
+SERVED_SOURCE_AGENT_LOOP = "agent-loop"
+VENDOR_REPORTED_SOURCES: tuple[str, ...] = ("served-header", "response-model")
+
+
+def vendor_observed(entries: Any) -> bool:
+    """True when EVERY entry names a model the vendor itself reported for that response.
+
+    An entry recorded as ``unknown`` / ``source="unobserved"`` is a call whose upstream named
+    nothing, so the set as a whole cannot be called vendor-observed. ``api-call`` (the generic
+    label older callers used) is not a vendor statement either.
+    """
+    clean = [e for e in (entries or []) if isinstance(e, dict)]
+    if not clean:
+        return False
+    for entry in clean:
+        model = str(entry.get("model") or "").strip().lower()
+        if not model or model == "unknown":
+            return False
+        if str(entry.get("source") or "").strip() not in VENDOR_REPORTED_SOURCES:
+            return False
+    return True
+
+
+def served_evidence_fields(
+    entries: Any, *, session_id: Optional[str] = None,
+    source: str = SERVED_SOURCE_AGENT_LOOP,
+) -> dict[str, Any]:
+    """Provenance stamp + durable mirror to write beside a ``models_served`` value."""
+    copied = [dict(entry) for entry in (entries or []) if isinstance(entry, dict)]
+    verified = vendor_observed(copied)
+    mirror: dict[str, Any] = {"source": source, "verified": verified, "entries": copied}
+    if session_id:
+        mirror["session_id"] = str(session_id)
+    return {
+        "served_source": source,
+        "served_verified": verified,
+        "served_at": int(time.time()),
+        SERVED_MODEL_EVIDENCE_KEY: mirror,
+    }
+

@@ -1,9 +1,6 @@
 --- a/review_independence.py
 +++ b/review_independence.py
-@@ -2470,12 +2470,22 @@
-     card = _card if _card is not None else load_card(task_id)
-     if not card:
-         return set()
+@@ -2473,6 +2473,16 @@
      measured = _own_implementer_families(card)
      if measured:
          return measured
@@ -20,13 +17,7 @@
      body = card["body"]
      if not _is_verdict_card(card) or declaration_fault(body) is not None:
          return set()
-     declared = declared_builder_families(body)
-     if not declared or not _has_citation(body):
-         return set()
-@@ -3871,37 +3881,127 @@
-     "REVIEW-INDEPENDENCE: card body has no BUILDER: <family> token. "
-     "The verdict gate parses tasks.body only and will refuse to record this review. "
-     "Record the builder family on the card before reviewing, or the review deadlocks the merge."
+@@ -3874,7 +3884,8 @@
  )
  
  
@@ -36,10 +27,7 @@
      """Claim-time trap. A reviewer card with no BUILDER token cannot record a verdict.
  
      Returns the warning text, or None when the card is not a review card or the
-     token is present. Fired before any review work, not after it.
- 
-     Fires for a reviewer-OWNED card (assignee is a reviewer profile) as well as for an
-     AR-shaped title, because the gate itself gates on either (is_review_title OR the
+@@ -3885,20 +3896,125 @@
      serving profile is the card's reviewer) and the trap is identical. An earlier
      assignee-is-not-a-reviewer veto silently skipped a reviewer-owned card whose title
      was not AR-shaped. This only injects text: it never refuses a claim.
@@ -64,6 +52,22 @@
      return MISSING_BUILDER_WARNING
 +
 +
++def _served_entries_from(meta: dict) -> list:
++    """``models_served`` entries, else the writer's durable mirror (SHA-5771 AR finding 4).
++
++    The host recorder owns ``models_served`` and empties the column when agent.log cannot
++    corroborate it; the same writer mirrors its entries under ``served_model_evidence``, which is
++    not one of the recorder's keys, so mirroring is what keeps a measured build readable.
++    """
++    entries = [e for e in (meta.get("models_served") or []) if isinstance(e, dict)]
++    if entries:
++        return entries
++    mirror = meta.get("served_model_evidence")
++    if isinstance(mirror, dict):
++        return [e for e in (mirror.get("entries") or []) if isinstance(e, dict)]
++    return []
++
++
 +def _recorded_families(db: str, task_id: str) -> set[str]:
 +    """Families named by this card's own run records (``models_served``), no log lookup.
 +
@@ -86,7 +90,7 @@
 +            continue
 +        if not isinstance(meta, dict):
 +            continue
-+        for entry in meta.get("models_served") or []:
++        for entry in _served_entries_from(meta):
 +            if not isinstance(entry, dict):
 +                continue
 +            fam = entry.get("family") or provider_family(
@@ -95,8 +99,8 @@
 +            if fam:
 +                fams.add(str(fam).strip().lower())
 +    return fams
-+
-+
+ 
+ 
 +def _parent_builder_families(card: dict) -> set[str]:
 +    """Families PROVEN by run records for a card that has no implementer run of its own.
 +
@@ -132,31 +136,24 @@
 +                pass
 +            fams |= _recorded_families(referenced["db"], referenced["id"])
 +    return fams
- 
- 
++
++
  def _print_claim_warning(argv: list[str]) -> int:
      """--claim-warning CARD_ID. Exit 0 always: a warning must not refuse the claim.
  
      With no card id, read {title, body, assignee} as JSON on stdin (fixture path).
--    """
 +
 +    When the card body has no ``BUILDER:`` token but the card's parent / BUILDER-CARD run
 +    records measured a builder family, the trap stays QUIET (SHA-5771): the operator used
 +    to reconstruct that family from ``agent.log`` and hand-type it, and the verdict gate
 +    now accepts the same machine record (``implementer_families``). Both sides read one
 +    predicate, so silence here cannot deadlock the verdict there.
-+    """
+     """
 +    card = None
      if len(argv) >= 3:
          card = load_card(argv[2])
          if not card:
-             print(f"card not found: {argv[2]}", file=sys.stderr)
-             return 2
-         title, body, assignee = card.get("title") or "", card.get("body") or "", card.get("assignee") or ""
-@@ -3911,13 +4011,13 @@
-         except json.JSONDecodeError as exc:
-             print(f"bad fixture json: {exc}", file=sys.stderr)
-             return 2
+@@ -3914,7 +4030,7 @@
          title = raw.get("title") or ""
          body = raw.get("body") or ""
          assignee = raw.get("assignee") or ""
@@ -165,6 +162,3 @@
      if warning:
          print(warning)
      if len(argv) >= 3:
-         # DM-5: stdout is the channel a worker actually reads at claim time. Report only.
-         try:
-             for line in model_override_anomaly_lines(argv[2]):
