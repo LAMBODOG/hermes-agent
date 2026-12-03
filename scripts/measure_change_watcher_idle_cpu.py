@@ -95,6 +95,22 @@ def _event_duty(server) -> dict:
     return rows
 
 
+def _store_key(server, path: Path):
+    """(mtime_ns, size) of the store and its WAL; the fix exports this, older trees only have mtimes."""
+    probe = getattr(server, "_store_change_key", None)
+    if probe is not None:
+        return probe(path)
+    key = []
+    for candidate in (path, path.with_name(f"{path.name}-wal")):
+        try:
+            stat = candidate.stat()
+        except OSError:
+            key.append(None)
+        else:
+            key.append((stat.st_mtime_ns, stat.st_size))
+    return tuple(key)
+
+
 def idle(seconds: float) -> int:
     from agent import skill_commands as sc
     from tui_gateway import server
@@ -103,6 +119,9 @@ def idle(seconds: float) -> int:
     duty = _event_duty(server)
     pid = os.getpid()
     samples: list[float] = []
+    store = HERMES / "state.db"
+    key = _store_key(server, store)
+    key_moves = 0
     cpu0, wall0 = _cpu_seconds(), time.perf_counter()
     next_sample_at = max(60.0, seconds / 10.0)  # ps %cpu is a ~1 min decaying average: skip the warm-up
     passes = 0
@@ -110,6 +129,10 @@ def idle(seconds: float) -> int:
         if elapsed >= next_sample_at:
             samples.append(_ps_cpu(pid))
             next_sample_at = elapsed + seconds / REPORT_SAMPLES
+        moved = _store_key(server, store)
+        if moved != key:
+            key_moves += 1
+            key = moved
         started = time.perf_counter()
         server._broadcast_watched_changes()  # the production call the watcher thread makes
         passes += 1
@@ -123,6 +146,7 @@ def idle(seconds: float) -> int:
         "wall_s": round(wall, 1),
         "cpu_s": round(cpu, 3),
         "duty_pct_of_one_core": round(100.0 * cpu / wall, 2),
+        "state_db_key_moves": key_moves,
         "ps_pct_cpu_samples": [round(s, 2) for s in samples],
         "ps_pct_cpu_max": round(max(samples, default=float("nan")), 2),
         "passes": passes,
