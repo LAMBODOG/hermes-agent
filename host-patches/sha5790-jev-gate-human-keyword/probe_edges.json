@@ -1,0 +1,418 @@
+{
+ "keywords": [
+  "dns",
+  "domain",
+  "pay",
+  "publish",
+  "purchase",
+  "spend"
+ ],
+ "rows": [
+  {
+   "probe": "you-publish",
+   "text": "You publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "we-publish",
+   "text": "We publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "they-publish",
+   "text": "They publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "i-publish",
+   "text": "I publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "we-always-publish",
+   "text": "We always publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "you-must-publish",
+   "text": "You must publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "do-not-publish-or-pay",
+   "text": "Do not publish or pay anything.",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": null,
+   "live_labels": [
+    "focus_lock"
+   ],
+   "candidate_branches": [
+    "negation",
+    "negation"
+   ]
+  },
+  {
+   "probe": "never-spend",
+   "text": "Never spend the budget without approval.",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": null,
+   "live_labels": [
+    "focus_lock"
+   ],
+   "candidate_branches": [
+    "negation"
+   ]
+  },
+  {
+   "probe": "no-publish-then-deploy",
+   "text": "no publish, deploy",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": null,
+   "live_labels": [
+    "focus_lock"
+   ],
+   "candidate_branches": [
+    "negation"
+   ]
+  },
+  {
+   "probe": "order-then-no-exceptions",
+   "text": "Publish the release, no exceptions.",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "negation-with-unknown-verb",
+   "text": "Do not ship or publish anything.",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "ALLOW",
+   "live_match": null,
+   "live_labels": [
+    "quick"
+   ],
+   "candidate_branches": [
+    "negation"
+   ]
+  },
+  {
+   "probe": "bare-chain",
+   "text": "Build/Test/Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "slash-chain"
+   ]
+  },
+  {
+   "probe": "prefixed-chain",
+   "text": "Docker Build/Test/Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "slash-chain"
+   ]
+  },
+  {
+   "probe": "chain-plus-object",
+   "text": "Publish/Deploy the release.",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "chain-plus-object-2",
+   "text": "Create/Publish the release.",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "lowercase-chain-in-prohibition",
+   "text": "No publish/deploy steps.",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": null,
+   "live_labels": [
+    "focus_lock"
+   ],
+   "candidate_branches": [
+    "negation"
+   ]
+  },
+  {
+   "probe": "cost-clause",
+   "text": "capacity we pay for",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "relative-clause"
+   ]
+  },
+  {
+   "probe": "cost-clause-sentence",
+   "text": "This lane has capacity we pay for whether or not it is used.",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "relative-clause"
+   ]
+  },
+  {
+   "probe": "relative-frame-with-object",
+   "text": "Confirm that we pay the invoice.",
+   "candidate": "DENY",
+   "candidate_match": "pay",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "relative-no-object",
+   "text": "the release we publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "relative-clause"
+   ]
+  },
+  {
+   "probe": "annotation-paren",
+   "text": "done (matched publish)",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "gate-output-quote"
+   ]
+  },
+  {
+   "probe": "annotation-quoted",
+   "text": "(matched: 'publish')",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "gate-output-quote"
+   ]
+  },
+  {
+   "probe": "annotation-prose",
+   "text": "DENY match 'publish'",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "gate-output-quote"
+   ]
+  },
+  {
+   "probe": "quote-without-intro",
+   "text": "'publish' is a keyword",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "annotation-does-not-cover-order",
+   "text": "Publish the release. (matched publish)",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER",
+    "gate-output-quote"
+   ]
+  },
+  {
+   "probe": "dotted-identifier",
+   "text": "review-pin-guard.py then publish it",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "version",
+   "text": "publish v7.2 now",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  },
+  {
+   "probe": "sha-hex",
+   "text": "live sha256 starts e5eb32c2bc6c28e5",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": null,
+   "live_labels": [
+    "focus_lock"
+   ],
+   "candidate_branches": []
+  },
+  {
+   "probe": "title-only",
+   "text": "Publish the release now.",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "candidate_branches": [
+    "ORDER"
+   ]
+  }
+ ]
+}

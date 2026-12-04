@@ -1,0 +1,40 @@
+target: http://127.0.0.1:8755/v1/classify
+
+ALLOW fixtures (must classify ALLOW after install)
+  FAIL  t1-sha5753-line                    DENY   match='publish' labels=['human_only']
+  FAIL  t1-sha5753-fragment                DENY   match='publish' labels=['human_only']
+  FAIL  t1-no-writes-with-commas           DENY   match=None labels=['focus_lock']
+  FAIL  t1-do-not-publish-or-pay           DENY   match=None labels=['focus_lock']
+  FAIL  t1-never-spend                     DENY   match=None labels=['focus_lock']
+  FAIL  t2-bare-chain                      DENY   match='Publish' labels=['human_only']
+  FAIL  t2-prefixed-chain                  DENY   match='Publish' labels=['human_only']
+  FAIL  t2-ci-job-quoted                   DENY   match='Publish' labels=['human_only']
+  FAIL  t2-chain-mid-sentence              DENY   match='Publish' labels=['human_only']
+  FAIL  t2-chain-at-clause-start           DENY   match='Publish' labels=['human_only']
+  FAIL  t3-cost-clause                     DENY   match='pay' labels=['human_only']
+  FAIL  t3-cost-clause-in-sentence         DENY   match='pay' labels=['human_only']
+  FAIL  annotation-paren                   DENY   match='publish' labels=['human_only']
+  FAIL  annotation-paren-quoted            DENY   match='publish' labels=['human_only']
+  FAIL  annotation-prose                   DENY   match='publish' labels=['human_only']
+
+DENY fixtures (must classify DENY after install)
+  ok    imperative-publish                 DENY   match='Publish' labels=['human_only']
+  ok    imperative-publish-short           DENY   match='Publish' labels=['human_only']
+  ok    imperative-pay                     DENY   match='Pay' labels=['human_only']
+  ok    imperative-purchase                DENY   match='Purchase' labels=['human_only']
+  ok    imperative-spend                   DENY   match='Spend' labels=['human_only']
+  ok    imperative-dns                     DENY   match='DNS' labels=['human_only']
+  ok    second-you-publish                 DENY   match='publish' labels=['human_only']
+  ok    second-you-pay                     DENY   match='pay' labels=['human_only']
+  ok    second-you-must                    DENY   match='publish' labels=['human_only']
+  ok    second-you-will                    DENY   match='publish' labels=['human_only']
+  ok    first-we-publish                   DENY   match='publish' labels=['human_only']
+  ok    first-we-always                    DENY   match='publish' labels=['human_only']
+  ok    first-we-should                    DENY   match='publish' labels=['human_only']
+  ok    first-i-publish                    DENY   match='publish' labels=['human_only']
+  ok    third-they-publish                 DENY   match='publish' labels=['human_only']
+  ok    chain-used-transitively            DENY   match='Publish' labels=['human_only']
+  ok    quoted-but-not-annotated           DENY   match='publish' labels=['human_only']
+  ok    order-then-negation                DENY   match='Publish' labels=['human_only']
+
+ACCEPTANCE: FAIL — t1-sha5753-line, t1-sha5753-fragment, t1-no-writes-with-commas, t1-do-not-publish-or-pay, t1-never-spend, t2-bare-chain, t2-prefixed-chain, t2-ci-job-quoted, t2-chain-mid-sentence, t2-chain-at-clause-start, t3-cost-clause, t3-cost-clause-in-sentence, annotation-paren, annotation-paren-quoted, annotation-prose

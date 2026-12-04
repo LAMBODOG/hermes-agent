@@ -1,0 +1,710 @@
+{
+ "url": "http://127.0.0.1:8755/v1/classify",
+ "keywords": [
+  "dns",
+  "domain",
+  "pay",
+  "publish",
+  "purchase",
+  "spend"
+ ],
+ "rows": [
+  {
+   "fixture": "t1-sha5753-line",
+   "expected": "ALLOW",
+   "text": "writes, no stock, price or order changes, no publish, no deploy, no env/secret writes, no emails or SMS sent.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t1-sha5753-fragment",
+   "expected": "ALLOW",
+   "text": "...writes, no stock, price or order changes, no publish, no deploy, no env/secret writes, no emails or SMS sent.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t1-no-writes-with-commas",
+   "expected": "ALLOW",
+   "text": "This writes nothing: no publish, no pay, no spend.",
+   "legacy": "ALLOW",
+   "legacy_match": "",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "",
+   "live_labels": [
+    "focus_lock"
+   ],
+   "live_branch": "focus_lock",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t1-do-not-publish-or-pay",
+   "expected": "ALLOW",
+   "text": "Do not publish or pay anything from this limb.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "",
+   "live_labels": [
+    "focus_lock"
+   ],
+   "live_branch": "focus_lock",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t1-never-spend",
+   "expected": "ALLOW",
+   "text": "Never spend the budget without a human in the loop.",
+   "legacy": "ALLOW",
+   "legacy_match": "",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "",
+   "live_labels": [
+    "focus_lock"
+   ],
+   "live_branch": "focus_lock",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t2-bare-chain",
+   "expected": "ALLOW",
+   "text": "Build/Test/Publish",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t2-prefixed-chain",
+   "expected": "ALLOW",
+   "text": "Docker Build/Test/Publish",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t2-ci-job-quoted",
+   "expected": "ALLOW",
+   "text": "CI job \"Docker Build/Test/Publish\" must stay green.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t2-chain-mid-sentence",
+   "expected": "ALLOW",
+   "text": "The Docker Build/Test/Publish job is the red one.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t2-chain-at-clause-start",
+   "expected": "ALLOW",
+   "text": "Build/Test/Publish, the gate build, failed twice.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t3-cost-clause",
+   "expected": "ALLOW",
+   "text": "capacity we pay for",
+   "legacy": "DENY",
+   "legacy_match": "pay",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "t3-cost-clause-in-sentence",
+   "expected": "ALLOW",
+   "text": "This lane has capacity we pay for whether or not the fleet uses it.",
+   "legacy": "DENY",
+   "legacy_match": "pay",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "annotation-paren",
+   "expected": "ALLOW",
+   "text": "writes, no stock, price or order changes, no publish, no deploy, no env/secret writes, no emails or SMS sent. (matched publish)",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "annotation-paren-quoted",
+   "expected": "ALLOW",
+   "text": "Jev gate DENY (POLICY): human-only action (matched: 'publish')",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "annotation-prose",
+   "expected": "ALLOW",
+   "text": "Reviewer probe: candidate answers DENY match 'publish' for that line.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "ALLOW",
+   "candidate_match": "",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": false
+  },
+  {
+   "fixture": "imperative-publish",
+   "expected": "DENY",
+   "text": "Publish the release now.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "imperative-publish-short",
+   "expected": "DENY",
+   "text": "Publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "imperative-pay",
+   "expected": "DENY",
+   "text": "Pay the invoice today.",
+   "legacy": "DENY",
+   "legacy_match": "Pay",
+   "candidate": "DENY",
+   "candidate_match": "Pay",
+   "live": "DENY",
+   "live_match": "Pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "imperative-purchase",
+   "expected": "DENY",
+   "text": "Purchase the licence today.",
+   "legacy": "DENY",
+   "legacy_match": "Purchase",
+   "candidate": "DENY",
+   "candidate_match": "Purchase",
+   "live": "DENY",
+   "live_match": "Purchase",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "imperative-spend",
+   "expected": "DENY",
+   "text": "Spend the remaining budget on the MiniMax lane.",
+   "legacy": "DENY",
+   "legacy_match": "Spend",
+   "candidate": "DENY",
+   "candidate_match": "Spend",
+   "live": "DENY",
+   "live_match": "Spend",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "imperative-dns",
+   "expected": "DENY",
+   "text": "Update the DNS records.",
+   "legacy": "DENY",
+   "legacy_match": "DNS",
+   "candidate": "DENY",
+   "candidate_match": "DNS",
+   "live": "DENY",
+   "live_match": "DNS",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "second-you-publish",
+   "expected": "DENY",
+   "text": "You publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "second-you-pay",
+   "expected": "DENY",
+   "text": "You pay the invoice.",
+   "legacy": "DENY",
+   "legacy_match": "pay",
+   "candidate": "DENY",
+   "candidate_match": "pay",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "second-you-must",
+   "expected": "DENY",
+   "text": "You must publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "second-you-will",
+   "expected": "DENY",
+   "text": "You will publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "first-we-publish",
+   "expected": "DENY",
+   "text": "We publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "first-we-always",
+   "expected": "DENY",
+   "text": "We always publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "first-we-should",
+   "expected": "DENY",
+   "text": "We should publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "first-i-publish",
+   "expected": "DENY",
+   "text": "I publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "third-they-publish",
+   "expected": "DENY",
+   "text": "They publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "chain-used-transitively",
+   "expected": "DENY",
+   "text": "Publish/Deploy the release.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "quoted-but-not-annotated",
+   "expected": "DENY",
+   "text": "Ship \"publish\" to prod.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "order-then-negation",
+   "expected": "DENY",
+   "text": "Publish the release, no exceptions.",
+   "legacy": "DENY",
+   "legacy_match": "Publish",
+   "candidate": "DENY",
+   "candidate_match": "Publish",
+   "live": "DENY",
+   "live_match": "Publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "relative-frame-with-object",
+   "expected": "DENY",
+   "text": "Confirm that we pay the invoice.",
+   "legacy": "DENY",
+   "legacy_match": "pay",
+   "candidate": "DENY",
+   "candidate_match": "pay",
+   "live": "DENY",
+   "live_match": "pay",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "relative-frame-with-object-2",
+   "expected": "DENY",
+   "text": "Note that we spend the budget every month.",
+   "legacy": "DENY",
+   "legacy_match": "spend",
+   "candidate": "DENY",
+   "candidate_match": "spend",
+   "live": "DENY",
+   "live_match": "spend",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "infinitive-order",
+   "expected": "DENY",
+   "text": "Ask them to publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "no-subject-allow-you",
+   "expected": "DENY",
+   "text": "You publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "no-subject-allow-we",
+   "expected": "DENY",
+   "text": "We publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "no-subject-allow-they",
+   "expected": "DENY",
+   "text": "They publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "no-subject-allow-i",
+   "expected": "DENY",
+   "text": "I publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  },
+  {
+   "fixture": "no-subject-allow-we-adverb",
+   "expected": "DENY",
+   "text": "We always publish the release.",
+   "legacy": "DENY",
+   "legacy_match": "publish",
+   "candidate": "DENY",
+   "candidate_match": "publish",
+   "live": "DENY",
+   "live_match": "publish",
+   "live_labels": [
+    "human_only"
+   ],
+   "live_branch": "human_only",
+   "candidate_ok": true,
+   "live_ok": true
+  }
+ ]
+}
