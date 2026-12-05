@@ -2,6 +2,8 @@
 
 Agent writes (create/edit/patch/write_file) are constrained to
 MAX_SKILL_CONTENT_CHARS (100k) and MAX_SKILL_FILE_BYTES (1 MiB).
+A SKILL.md body is additionally held to skills.skill_md_max_bytes (60,000 B default),
+the size past which the whole-file loader truncates and silently drops rules (P525).
 Hand-placed and hub-installed skills have no hard limit.
 """
 
@@ -59,8 +61,11 @@ class TestCreateSkillSizeLimit:
         assert result["success"] is True
 
 
-    def test_create_at_limit(self, isolate_skills):
-        # Content at exactly the limit should succeed
+    def test_create_at_limit(self, isolate_skills, monkeypatch):
+        # Content at exactly the 100k char safety stop should succeed. Disable the SKILL.md
+        # body-byte ceiling (skills.skill_md_max_bytes) so this isolates the char stop: at 100k
+        # chars the body is also past the default 60k-byte ceiling, and that is a separate guard.
+        monkeypatch.setattr("tools.skill_manager_tool.get_skill_md_max_bytes", lambda: 0)
         frontmatter = "---\nname: edge-skill\ndescription: Edge case\n---\n# Edge\n\n"
         body_budget = MAX_SKILL_CONTENT_CHARS - len(frontmatter)
         content = frontmatter + ("x" * body_budget)

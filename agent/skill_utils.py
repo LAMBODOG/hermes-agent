@@ -864,6 +864,39 @@ def get_skill_desc_limit() -> int:
     return max(SKILL_PROMPT_DESC_LIMIT, min(val, _SKILL_PROMPT_DESC_LIMIT_MAX))
 
 
+SKILL_MD_MAX_BYTES_DEFAULT = 60_000
+
+
+def _positive_int_config(key: str) -> int | None:
+    """``skills.<key>`` parsed to a positive int, else None (accepts an int or a digit string)."""
+    val = _skills_cfg_get(key)
+    if isinstance(val, str):
+        val = val.strip()
+        if not val.isdigit():
+            return None
+        val = int(val)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def get_skill_md_max_bytes() -> int:
+    """Body-byte ceiling for an agent-written SKILL.md (``skills.skill_md_max_bytes``); 60,000 when
+    unset, 0 (off) when configured to a non-positive value. The filesystem byte length, not the
+    character length, is what the whole-file loader measures, so the ceiling is bytes."""
+    raw = _skills_cfg_get("skill_md_max_bytes")
+    if raw is None:
+        return SKILL_MD_MAX_BYTES_DEFAULT
+    limit = _positive_int_config("skill_md_max_bytes")
+    return limit or 0
+
+
+def is_skill_md_max_bytes_exempt(name: str) -> bool:
+    """True when ``skills.skill_md_max_bytes_exempt`` names this skill (per-skill opt-out)."""
+    exempt = _skills_cfg_get("skill_md_max_bytes_exempt")
+    return isinstance(exempt, list) and name in {str(n).strip() for n in exempt}
+
+
 def _normalize_skill_description(frontmatter: dict[str, Any]) -> str:
     """Normalize a skill's description field for comparison/truncation."""
     raw_desc = frontmatter.get("description", "")

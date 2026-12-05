@@ -1436,6 +1436,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
         # the ledger append-only forever, the previous behaviour).
         "ledger_max_bytes": 5 * 1024 * 1024,
+        # Body-byte ceiling for a SKILL.md written by skill_manage (create/edit/patch). A body
+        # larger than this bypasses the loader's whole-file read (it is truncated and rules are
+        # silently lost), so skill_manage refuses it and names references/<topic>.md as the home
+        # for the overflow. 0 = off (the 100k-char safety stop still applies). The 60,000-byte
+        # default matches the fleet skill loader's ceiling (P496/P525).
+        "skill_md_max_bytes": 60000,
+        # Opt a single skill out of the byte ceiling by name (e.g. a deliberately large class-level
+        # skill). The 100k-char safety stop still applies.
+        "skill_md_max_bytes_exempt": [],
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

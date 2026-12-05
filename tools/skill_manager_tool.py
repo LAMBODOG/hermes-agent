@@ -25,6 +25,8 @@ from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
     get_skill_desc_limit,
+    get_skill_md_max_bytes,
+    is_skill_md_max_bytes_exempt,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
@@ -190,6 +192,30 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
             f"Consider splitting into a smaller SKILL.md with supporting files in references/ "
             f"or templates/.")
     return None
+
+
+def _skill_md_ceiling_error(name: str, content: str) -> Optional[str]:
+    """Refuse a SKILL.md write whose UTF-8 byte length exceeds skills.skill_md_max_bytes.
+
+    The skill loader reads SKILL.md whole and truncates past its ceiling, silently dropping any
+    rules past the cut (P496/P525: ar-verify-findings hit 60,226 B and lost rules twice). A ceiling
+    past which the loader truncates is not a size the agent may write, so the write is refused and
+    the fix is named: carry the overflow in references/<topic>.md and leave a pointer line here.
+    The ceiling is per-skill opt-out via skills.skill_md_max_bytes_exempt; 0 disables it."""
+    limit = get_skill_md_max_bytes()
+    if limit <= 0 or is_skill_md_max_bytes_exempt(name):
+        return None
+    size = len(content.encode("utf-8"))
+    if size <= limit:
+        return None
+    over = size - limit
+    return (
+        f"SKILL.md for '{name}' would be {size:,} bytes, past the {limit:,}-byte ceiling "
+        f"(over by {over:,}). The skill loader truncates a SKILL.md past this size and silently "
+        f"drops the rules beyond the cut. Move the new rules into "
+        f"references/<topic>.md (skill_manage action=write_file) and leave a one-line pointer to it "
+        f"in the body. If this skill must stay whole, add '{name}' to skills.skill_md_max_bytes_exempt "
+        f"or raise skills.skill_md_max_bytes.")
 
 
 def _description_of(content: Optional[str]) -> Optional[str]:
@@ -413,8 +439,11 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
-    if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
-        return _err(err)
+    if target == skill_dir / "SKILL.md":
+        if err := _description_budget_error(content, before=original):
+            return _err(err)
+        if err := _skill_md_ceiling_error(name, content):
+            return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
